@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -76,7 +77,7 @@ static void *peer_responder_thread(void *arg) {
     }
     rsp[0] = (uint8_t)((rx[0] & 0xF0U) | AVDTP_MSG_RESPONSE_ACCEPT);
     rsp[1] = (uint8_t)(rx[1] & 0x3FU);
-    (void)send(ctx->sig_peer_fd, rsp, sizeof(rsp), 0);
+    (void)send(ctx->sig_peer_fd, rsp, sizeof(rsp), MSG_EOR);
   }
   return NULL;
 }
@@ -104,6 +105,7 @@ int main(void) {
   int sig_pair[2];
   int med_pair[2];
 
+  signal(SIGPIPE, SIG_IGN);
   assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
   assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, med_pair) == 0);
   assert(bta2dpd_state_init(&st) == 0);
@@ -134,7 +136,7 @@ int main(void) {
   bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672, &sess, &ctx.cfg);
 
   pthread_join(prod_th, NULL);
-  shutdown(sig_pair[0], SHUT_RDWR);
+  shutdown(sig_pair[1], SHUT_RDWR);
   shutdown(med_pair[0], SHUT_RDWR);
   pthread_join(peer_th, NULL);
   pthread_join(sink_th, NULL);
