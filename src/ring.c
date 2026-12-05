@@ -112,12 +112,15 @@ int bta2dpd_resample_scale_stereo(const int16_t *in, size_t in_frames, int chann
     return -1;
   }
 
+  if (in_frames > SIZE_MAX / (size_t)dst_rate) {
+    return -1;
+  }
   out_frames = (in_frames * (size_t)dst_rate) / (size_t)src_rate;
   if (out_frames == 0U) {
     out_frames = 1U;
   }
   if (out_frames > out_cap_frames) {
-    out_frames = out_cap_frames;
+    return -1;
   }
 
   for (size_t i = 0; i < out_frames; i++) {

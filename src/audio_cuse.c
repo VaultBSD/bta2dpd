@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,6 +35,7 @@
 
 struct bta2dpd_client {
   struct bta2dpd_state *st;
+  pthread_mutex_t mtx;
   bool is_mixer;
   int rate;
   int channels;
@@ -50,13 +52,20 @@ static int cuse_workers_started;
 static int cuse_open_cb(struct cuse_dev *cdev, int fflags) {
   struct bta2dpd_state *st = cuse_dev_get_priv0(cdev);
   struct bta2dpd_client *cl;
+  uint32_t rate;
+  int clients;
 
   cl = calloc(1, sizeof(*cl));
   if (cl == NULL)
     return (CUSE_ERR_NO_MEMORY);
+  if (pthread_mutex_init(&cl->mtx, NULL) != 0) {
+    free(cl);
+    return (CUSE_ERR_NO_MEMORY);
+  }
 
+  rate = atomic_load(&st->active_rate);
   cl->st = st;
-  cl->rate = (int)((st->active_rate != 0) ? st->active_rate : st->cfg.sample_rate);
+  cl->rate = (int)((rate != 0U) ? rate : st->cfg.sample_rate);
   cl->channels = 2;
   cl->format = AFMT_S16_LE;
   cl->frag_size = BTA2DPD_FRAG_BYTES_DEF;
@@ -67,16 +76,18 @@ static int cuse_open_cb(struct cuse_dev *cdev, int fflags) {
 
   pthread_mutex_lock(&st->lock);
   st->open_clients++;
+  clients = st->open_clients;
   pthread_cond_broadcast(&st->stream_cv);
   pthread_mutex_unlock(&st->lock);
 
-  bta2dpd_log(1, "cuse: client opened /dev/%s (clients=%d)\n", st->cfg.dsp_name, st->open_clients);
+  bta2dpd_log(1, "cuse: client opened /dev/%s (clients=%d)\n", st->cfg.dsp_name, clients);
   return (CUSE_ERR_NONE);
 }
 
 static int cuse_close_cb(struct cuse_dev *cdev, int fflags __unused) {
   struct bta2dpd_client *cl = cuse_dev_get_per_file_handle(cdev);
   struct bta2dpd_state *st;
+  int clients;
 
   if (cl == NULL)
     return (CUSE_ERR_NONE);
@@ -85,10 +96,12 @@ static int cuse_close_cb(struct cuse_dev *cdev, int fflags __unused) {
   pthread_mutex_lock(&st->lock);
   if (st->open_clients > 0)
     st->open_clients--;
+  clients = st->open_clients;
   pthread_cond_broadcast(&st->stream_cv);
   pthread_mutex_unlock(&st->lock);
 
-  bta2dpd_log(1, "cuse: client closed /dev/%s (clients=%d)\n", st->cfg.dsp_name, st->open_clients);
+  bta2dpd_log(1, "cuse: client closed /dev/%s (clients=%d)\n", st->cfg.dsp_name, clients);
+  pthread_mutex_destroy(&cl->mtx);
   free(cl);
   cuse_dev_set_per_file_handle(cdev, NULL);
   return (CUSE_ERR_NONE);
@@ -105,29 +118,49 @@ static int cuse_write_cb(struct cuse_dev *cdev, int fflags, const void *user_ptr
   struct bta2dpd_state *st;
   int16_t in[4096];
   int16_t stereo_out[4096];
-  size_t frame_bytes, in_frames, out_frames = 0;
-  uint32_t dst_rate;
-  int play_vol, cuse_err;
+  size_t frame_bytes, in_frames, max_in, out_cap_frames, max_resamp_in, out_frames = 0;
+  uint32_t src_rate, dst_rate;
+  int channels, play_vol, cuse_err;
+  bool nonblock;
 
-  if (cl == NULL || len <= 0)
+  if (cl == NULL || cl->is_mixer || len <= 0)
     return (CUSE_ERR_INVALID);
 
   st = cl->st;
-  frame_bytes = (size_t)cl->channels * sizeof(int16_t);
+  pthread_mutex_lock(&cl->mtx);
+  channels = cl->channels;
+  src_rate = (cl->rate > 0) ? (uint32_t)cl->rate : 0U;
+  nonblock = cl->nonblock;
+  pthread_mutex_unlock(&cl->mtx);
+
+  dst_rate = atomic_load(&st->active_rate);
+  if (dst_rate == 0U)
+    dst_rate = st->cfg.sample_rate;
+  if ((channels != 1 && channels != 2) || src_rate == 0U || dst_rate == 0U)
+    return (CUSE_ERR_INVALID);
+
+  frame_bytes = (size_t)channels * sizeof(int16_t);
   in_frames = (size_t)len / frame_bytes;
   if (in_frames == 0)
     return (0);
-  if (in_frames * (size_t)cl->channels > nitems(in))
-    in_frames = nitems(in) / (size_t)cl->channels;
+
+  max_in = nitems(in) / (size_t)channels;
+  out_cap_frames = nitems(stereo_out) / 2U;
+  max_resamp_in = (out_cap_frames * (size_t)src_rate) / (size_t)dst_rate;
+  if (max_resamp_in == 0U)
+    max_resamp_in = 1U;
+  if (in_frames > max_in)
+    in_frames = max_in;
+  if (in_frames > max_resamp_in)
+    in_frames = max_resamp_in;
 
   cuse_err = cuse_copy_in(user_ptr, in, (int)(in_frames * frame_bytes));
   if (cuse_err != CUSE_ERR_NONE)
     return (cuse_err);
 
-  dst_rate = (st->active_rate != 0) ? st->active_rate : st->cfg.sample_rate;
   play_vol = atomic_load(&st->play_vol_pct);
-  if (bta2dpd_resample_scale_stereo(in, in_frames, cl->channels, (uint32_t)cl->rate, dst_rate,
-                                    play_vol, stereo_out, nitems(stereo_out) / 2U, &out_frames)
+  if (bta2dpd_resample_scale_stereo(in, in_frames, channels, src_rate, dst_rate, play_vol,
+                                    stereo_out, out_cap_frames, &out_frames)
       < 0)
     return (CUSE_ERR_INVALID);
 
@@ -145,31 +178,83 @@ static int cuse_write_cb(struct cuse_dev *cdev, int fflags, const void *user_ptr
     }
     pthread_mutex_unlock(&st->audio_mtx);
 
-    if ((fflags & CUSE_FFLAG_NONBLOCK) != 0 || cl->nonblock)
+    if ((fflags & CUSE_FFLAG_NONBLOCK) != 0 || nonblock)
       return (CUSE_ERR_WOULDBLOCK);
 
     usleep(3000);
   }
 
+  pthread_mutex_lock(&cl->mtx);
   cl->tx_bytes += in_frames * frame_bytes;
+  pthread_mutex_unlock(&cl->mtx);
   return ((int)(in_frames * frame_bytes));
+}
+
+union cuse_ioctl_data {
+  int val;
+  audio_buf_info bi;
+  count_info ci;
+  oss_audioinfo ai;
+  mixer_info mi;
+};
+
+static bool handle_mixer_ioctl(struct bta2dpd_state *st, unsigned long cmd,
+                               union cuse_ioctl_data *data) {
+  switch (cmd) {
+  case SOUND_MIXER_READ_VOLUME:
+  case SOUND_MIXER_READ_PCM: {
+    int pct = bta2dpd_clamp_vol_pct(atomic_load(&st->play_vol_pct));
+
+    data->val = pct | (pct << 8);
+    return (true);
+  }
+
+  case SOUND_MIXER_WRITE_VOLUME:
+  case SOUND_MIXER_WRITE_PCM: {
+    int pct = bta2dpd_oss_vol_to_pct(data->val);
+
+    atomic_store(&st->play_vol_pct, pct);
+    atomic_fetch_add(&st->mixer_mod_cnt, 1);
+    data->val = pct | (pct << 8);
+    return (true);
+  }
+
+  case OSS_GETVERSION:
+    data->val = SOUND_VERSION;
+    return (true);
+
+  case SOUND_MIXER_INFO:
+    strlcpy(data->mi.id, "BTA2DPD", sizeof(data->mi.id));
+    strlcpy(data->mi.name, "Bluetooth A2DP", sizeof(data->mi.name));
+    data->mi.modify_counter = atomic_load(&st->mixer_mod_cnt);
+    return (true);
+
+  case SOUND_MIXER_READ_DEVMASK:
+  case SOUND_MIXER_READ_STEREODEVS:
+    data->val = SOUND_MASK_VOLUME | SOUND_MASK_PCM;
+    return (true);
+
+  case SOUND_MIXER_READ_RECMASK:
+  case SOUND_MIXER_READ_RECSRC:
+  case SOUND_MIXER_WRITE_RECSRC:
+  case SOUND_MIXER_READ_CAPS:
+    data->val = 0;
+    return (true);
+
+  default:
+    return (false);
+  }
 }
 
 static int cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
                          void *user_data) {
   struct bta2dpd_client *cl = cuse_dev_get_per_file_handle(cdev);
   struct bta2dpd_state *st;
-  union {
-    int val;
-    audio_buf_info bi;
-    count_info ci;
-    oss_audioinfo ai;
-    mixer_info mi;
-  } data;
+  union cuse_ioctl_data data;
   size_t io_size;
   int err = CUSE_ERR_NONE;
 
-  if (cl == NULL)
+  if (cl == NULL || cl->is_mixer)
     return (CUSE_ERR_INVALID);
   st = cl->st;
   memset(&data, 0, sizeof(data));
@@ -197,14 +282,19 @@ static int cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned lo
     break;
 
   case SNDCTL_DSP_NONBLOCK:
+    pthread_mutex_lock(&cl->mtx);
     cl->nonblock = true;
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case FIONBIO:
+    pthread_mutex_lock(&cl->mtx);
     cl->nonblock = (data.val != 0);
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case SNDCTL_DSP_SPEED:
+    pthread_mutex_lock(&cl->mtx);
     if (data.val <= 0) {
       data.val = cl->rate;
     } else {
@@ -214,14 +304,18 @@ static int cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned lo
         data.val = 48000;
       cl->rate = data.val;
     }
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case SNDCTL_DSP_STEREO:
+    pthread_mutex_lock(&cl->mtx);
     cl->channels = (data.val != 0) ? 2 : 1;
     data.val = (cl->channels == 2) ? 1 : 0;
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case SNDCTL_DSP_CHANNELS:
+    pthread_mutex_lock(&cl->mtx);
     if (data.val == 0) {
       data.val = cl->channels;
     } else if (data.val == 1 || data.val == 2) {
@@ -230,14 +324,19 @@ static int cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned lo
       cl->channels = 2;
       data.val = 2;
     }
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case SOUND_PCM_READ_CHANNELS:
+    pthread_mutex_lock(&cl->mtx);
     data.val = cl->channels;
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case SOUND_PCM_READ_RATE:
+    pthread_mutex_lock(&cl->mtx);
     data.val = cl->rate;
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case SOUND_PCM_READ_BITS:
@@ -250,7 +349,9 @@ static int cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned lo
 
   case SNDCTL_DSP_SETFMT:
     data.val = AFMT_S16_LE;
+    pthread_mutex_lock(&cl->mtx);
     cl->format = AFMT_S16_LE;
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case SNDCTL_DSP_GETCAPS:
@@ -258,108 +359,105 @@ static int cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned lo
     break;
 
   case SNDCTL_DSP_GETBLKSIZE:
+    pthread_mutex_lock(&cl->mtx);
     data.val = cl->frag_size;
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case SNDCTL_DSP_SETBLKSIZE:
+    pthread_mutex_lock(&cl->mtx);
     if (data.val >= 256 && data.val <= 16384)
       cl->frag_size = data.val;
     data.val = cl->frag_size;
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case SNDCTL_DSP_SETFRAGMENT: {
-    int sz = 1 << (data.val & 0xFFFF);
+    unsigned int shift = (unsigned int)data.val & 0xFFFFU;
 
-    if (sz >= 256 && sz <= 16384)
-      cl->frag_size = sz;
+    if (shift >= 8U && shift <= 14U) {
+      pthread_mutex_lock(&cl->mtx);
+      cl->frag_size = (int)(1U << shift);
+      pthread_mutex_unlock(&cl->mtx);
+    }
     break;
   }
 
   case SNDCTL_DSP_GETISPACE:
+    pthread_mutex_lock(&cl->mtx);
     data.bi.fragsize = cl->frag_size;
+    pthread_mutex_unlock(&cl->mtx);
     data.bi.fragstotal = 0;
     data.bi.bytes = 0;
     data.bi.fragments = 0;
     break;
 
   case SNDCTL_DSP_GETOSPACE: {
-    int avail;
+    int avail, channels, frag_size;
+
+    pthread_mutex_lock(&cl->mtx);
+    channels = cl->channels;
+    frag_size = (cl->frag_size > 0) ? cl->frag_size : BTA2DPD_FRAG_BYTES_DEF;
+    pthread_mutex_unlock(&cl->mtx);
 
     pthread_mutex_lock(&st->audio_mtx);
-    avail = (int)(bta2dpd_ring_free(&st->tx_ring) * (size_t)cl->channels * sizeof(int16_t));
+    avail = (int)(bta2dpd_ring_free(&st->tx_ring) * (size_t)channels * sizeof(int16_t));
     pthread_mutex_unlock(&st->audio_mtx);
-    if (avail > cl->frag_size * BTA2DPD_FRAGS_TOTAL)
-      avail = cl->frag_size * BTA2DPD_FRAGS_TOTAL;
-    data.bi.fragsize = cl->frag_size;
+    if (avail > frag_size * BTA2DPD_FRAGS_TOTAL)
+      avail = frag_size * BTA2DPD_FRAGS_TOTAL;
+    data.bi.fragsize = frag_size;
     data.bi.fragstotal = BTA2DPD_FRAGS_TOTAL;
     data.bi.bytes = avail;
-    data.bi.fragments = avail / cl->frag_size;
+    data.bi.fragments = avail / frag_size;
     break;
   }
 
-  case SNDCTL_DSP_GETODELAY:
+  case SNDCTL_DSP_GETODELAY: {
+    int channels;
+
+    pthread_mutex_lock(&cl->mtx);
+    channels = cl->channels;
+    pthread_mutex_unlock(&cl->mtx);
+
     pthread_mutex_lock(&st->audio_mtx);
-    data.val = (int)(st->tx_ring.count * (size_t)cl->channels * sizeof(int16_t));
+    data.val = (int)(st->tx_ring.count * (size_t)channels * sizeof(int16_t));
     pthread_mutex_unlock(&st->audio_mtx);
     break;
+  }
 
-  case SNDCTL_DSP_GETOPTR:
-    data.ci.bytes = (int)(cl->tx_bytes & 0x7FFFFFFF);
-    data.ci.blocks = data.ci.bytes / cl->frag_size;
-    data.ci.ptr = data.ci.bytes % (cl->frag_size * BTA2DPD_FRAGS_TOTAL);
+  case SNDCTL_DSP_GETOPTR: {
+    int frag_size;
+    uint64_t tx_bytes;
+
+    pthread_mutex_lock(&cl->mtx);
+    frag_size = (cl->frag_size > 0) ? cl->frag_size : BTA2DPD_FRAG_BYTES_DEF;
+    tx_bytes = cl->tx_bytes;
+    pthread_mutex_unlock(&cl->mtx);
+
+    data.ci.bytes = (int)(tx_bytes & 0x7FFFFFFF);
+    data.ci.blocks = data.ci.bytes / frag_size;
+    data.ci.ptr = data.ci.bytes % (frag_size * BTA2DPD_FRAGS_TOTAL);
     break;
+  }
 
   case SNDCTL_DSP_SETTRIGGER:
+    pthread_mutex_lock(&cl->mtx);
     cl->tx_enabled = ((data.val & PCM_ENABLE_OUTPUT) != 0);
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case SNDCTL_DSP_GETTRIGGER:
+    pthread_mutex_lock(&cl->mtx);
     data.val = cl->tx_enabled ? PCM_ENABLE_OUTPUT : 0;
+    pthread_mutex_unlock(&cl->mtx);
     break;
 
   case SNDCTL_DSP_GETPLAYVOL:
-  case SOUND_MIXER_READ_VOLUME:
-  case SOUND_MIXER_READ_PCM: {
-    int pct = bta2dpd_clamp_vol_pct(atomic_load(&st->play_vol_pct));
-
-    data.val = pct | (pct << 8);
+    (void)handle_mixer_ioctl(st, SOUND_MIXER_READ_PCM, &data);
     break;
-  }
 
   case SNDCTL_DSP_SETPLAYVOL:
-  case SOUND_MIXER_WRITE_VOLUME:
-  case SOUND_MIXER_WRITE_PCM: {
-    int pct = bta2dpd_oss_vol_to_pct(data.val);
-
-    atomic_store(&st->play_vol_pct, pct);
-    atomic_fetch_add(&st->mixer_mod_cnt, 1);
-    data.val = pct | (pct << 8);
-    break;
-  }
-
-  case OSS_GETVERSION:
-    data.val = SOUND_VERSION;
-    break;
-
-  case SOUND_MIXER_INFO:
-    strlcpy(data.mi.id, "BTA2DPD", sizeof(data.mi.id));
-    strlcpy(data.mi.name, "Bluetooth A2DP", sizeof(data.mi.name));
-    data.mi.modify_counter = atomic_load(&st->mixer_mod_cnt);
-    break;
-
-  case SOUND_MIXER_READ_DEVMASK:
-    data.val = SOUND_MASK_VOLUME | SOUND_MASK_PCM;
-    break;
-
-  case SOUND_MIXER_READ_RECMASK:
-  case SOUND_MIXER_READ_RECSRC:
-  case SOUND_MIXER_WRITE_RECSRC:
-  case SOUND_MIXER_READ_CAPS:
-    data.val = 0;
-    break;
-
-  case SOUND_MIXER_READ_STEREODEVS:
-    data.val = SOUND_MASK_VOLUME | SOUND_MASK_PCM;
+    (void)handle_mixer_ioctl(st, SOUND_MIXER_WRITE_PCM, &data);
     break;
 
   case SNDCTL_AUDIOINFO:
@@ -375,7 +473,9 @@ static int cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned lo
     break;
 
   default:
-    return (CUSE_ERR_INVALID);
+    if (!handle_mixer_ioctl(st, cmd, &data))
+      return (CUSE_ERR_INVALID);
+    break;
   }
 
   if ((cmd & IOC_OUT) != 0 && io_size > 0)
@@ -435,10 +535,40 @@ static int mixer_close_cb(struct cuse_dev *cdev, int fflags __unused) {
   return (CUSE_ERR_NONE);
 }
 
+static int mixer_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
+                          void *user_data) {
+  struct bta2dpd_client *cl = cuse_dev_get_per_file_handle(cdev);
+  union cuse_ioctl_data data;
+  size_t io_size;
+  int err = CUSE_ERR_NONE;
+
+  if (cl == NULL || !cl->is_mixer)
+    return (CUSE_ERR_INVALID);
+  memset(&data, 0, sizeof(data));
+
+  io_size = IOCPARM_LEN(cmd);
+  if (io_size > sizeof(data))
+    return (CUSE_ERR_INVALID);
+
+  if ((cmd & IOC_IN) != 0 && io_size > 0) {
+    err = cuse_copy_in(user_data, &data, (int)io_size);
+    if (err != CUSE_ERR_NONE)
+      return (err);
+  }
+
+  if (!handle_mixer_ioctl(cl->st, cmd, &data))
+    return (CUSE_ERR_INVALID);
+
+  if ((cmd & IOC_OUT) != 0 && io_size > 0)
+    err = cuse_copy_out(&data, user_data, (int)io_size);
+
+  return (err);
+}
+
 static const struct cuse_methods bta2dpd_mixer_methods = {
     .cm_open = mixer_open_cb,
     .cm_close = mixer_close_cb,
-    .cm_ioctl = cuse_ioctl_cb,
+    .cm_ioctl = mixer_ioctl_cb,
 };
 
 static bool parse_dsp_unit(const char *name, int *unit_out) {
@@ -492,7 +622,7 @@ static int create_dev_symlink(const char *link_path, const char *target_path) {
 static void *cuse_worker_fn(void *arg) {
   struct bta2dpd_state *st = arg;
 
-  while (st->running) {
+  while (atomic_load(&st->running) != 0) {
     if (cuse_wait_and_process() != CUSE_ERR_NONE)
       break;
   }
@@ -599,6 +729,10 @@ int bta2dpd_audio_init(struct bta2dpd_state *st) {
     if (pthread_create(&cuse_workers[i], NULL, cuse_worker_fn, st) == 0)
       cuse_workers_started++;
   }
+  if (cuse_workers_started == 0) {
+    fprintf(stderr, "failed to start CUSE worker threads\n");
+    goto fail;
+  }
 
   if (st->dsp_symlink_path[0] != '\0') {
     bta2dpd_log(0,
@@ -620,11 +754,14 @@ fail:
 void bta2dpd_audio_shutdown(struct bta2dpd_state *st) {
   int i;
 
+  atomic_store(&st->running, 0);
   destroy_cuse_devs(st);
+  (void)cuse_uninit();
   for (i = 0; i < cuse_workers_started; i++)
-    pthread_join(cuse_workers[i], NULL);
+    (void)pthread_kill(cuse_workers[i], SIGTERM);
+  for (i = 0; i < cuse_workers_started; i++)
+    (void)pthread_join(cuse_workers[i], NULL);
   cuse_workers_started = 0;
-  cuse_uninit();
 }
 
 #else /* !__FreeBSD__ */

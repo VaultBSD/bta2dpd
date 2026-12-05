@@ -38,7 +38,7 @@ struct bta2dpd_state {
 
   _Atomic int running;
 
-  uint32_t active_rate;
+  _Atomic uint32_t active_rate;
   uint8_t active_codec;
   int open_clients;
   long idle_suspend_us;

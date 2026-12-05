@@ -27,7 +27,7 @@ int bta2dpd_state_init(struct bta2dpd_state *st) {
   st->sig_fd = -1;
   st->media_fd = -1;
   atomic_init(&st->running, 1);
-  st->active_rate = st->cfg.sample_rate;
+  atomic_init(&st->active_rate, st->cfg.sample_rate);
   st->idle_suspend_us = 1000000L;
   st->transact_timeout_ms = 5000;
   atomic_init(&st->play_vol_pct, 100);

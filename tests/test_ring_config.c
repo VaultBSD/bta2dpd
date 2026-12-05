@@ -82,15 +82,48 @@ static void test_volume_and_resampler(void) {
   assert(bta2dpd_resample_scale_stereo(in_mono, 4, 1, 48000, 48000, 100, out, 16, &written) == 0);
   assert(written == 4U && out[2] == 2000 && out[3] == 2000);
 
-  /* Resampling 44100 -> 48000 and down 96000 -> 48000 (clamped to cap) */
+  /* Resampling 44100 -> 48000 and down 96000 -> 48000 */
   assert(bta2dpd_resample_scale_stereo(in_stereo, 4, 2, 44100, 48000, 100, out, 16, &written) == 0);
   assert(written == 4U && out[0] == 1000 && out[6] == 4000);
 
-  assert(bta2dpd_resample_scale_stereo(in_mono, 4, 1, 24000, 48000, 100, out, 3, &written) == 0);
-  assert(written == 3U);
+  /* Reject resampling when output buffer cannot hold all resampled frames. */
+  written = 99U;
+  assert(bta2dpd_resample_scale_stereo(in_mono, 4, 1, 24000, 48000, 100, out, 3, &written) == -1);
+  assert(written == 99U);
+  assert(bta2dpd_resample_scale_stereo(in_mono, 4, 1, 24000, 48000, 100, out, 8, &written) == 0);
+  assert(written == 8U && out[0] == 1000 && out[1] == 1000 && out[14] == 4000 && out[15] == 4000);
 
   assert(bta2dpd_resample_scale_stereo(in_stereo, 1, 2, 96000, 48000, 100, out, 16, &written) == 0);
   assert(written == 1U && out[0] == 1000 && out[1] == -1000);
+
+  assert(bta2dpd_resample_scale_stereo(in_stereo, 4, 2, 96000, 48000, 100, out, 2, &written) == 0);
+  assert(written == 2U && out[0] == 1000 && out[2] == 4000);
+  assert(bta2dpd_resample_scale_stereo(in_stereo, 4, 2, 96000, 48000, 100, out, 1, &written) == -1);
+  assert(bta2dpd_resample_scale_stereo(in_stereo, SIZE_MAX, 2, 44100, 48000, 100, out, 16, &written)
+         == -1);
+
+  {
+    int16_t big_in[4096];
+    int16_t big_out[4096];
+    size_t out_cap = 2048U;
+    size_t max_in = (out_cap * 44100U) / 48000U;
+
+    memset(big_in, 0, sizeof(big_in));
+    assert(bta2dpd_resample_scale_stereo(big_in, 2048U, 2, 44100, 48000, 100, big_out, out_cap,
+                                         &written)
+           == -1);
+    assert(bta2dpd_resample_scale_stereo(big_in, max_in, 2, 44100, 48000, 100, big_out, out_cap,
+                                         &written)
+           == 0);
+    assert(written <= out_cap);
+    assert(bta2dpd_resample_scale_stereo(big_in, 4096U, 1, 48000, 48000, 100, big_out, out_cap,
+                                         &written)
+           == -1);
+    assert(bta2dpd_resample_scale_stereo(big_in, out_cap, 1, 48000, 48000, 100, big_out, out_cap,
+                                         &written)
+           == 0);
+    assert(written == out_cap);
+  }
 }
 
 static void test_config_and_time(void) {

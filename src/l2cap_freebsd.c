@@ -78,8 +78,8 @@ static void ensure_ssp_enabled(int hfd) {
                        &orig_scan, 1, rp, 1);
 }
 
-static int wait_hci_event(struct bta2dpd_state *st, int hfd, uint8_t want_evt, uint16_t handle,
-                          uint8_t *out_status, uint8_t *out_enc) {
+static int wait_hci_event(struct bta2dpd_state *st, int hfd, uint8_t want_evt, uint16_t want_opcode,
+                          uint16_t handle, uint8_t *out_status, uint8_t *out_enc) {
   struct timespec start;
   struct timespec now;
 
@@ -104,25 +104,43 @@ static int wait_hci_event(struct bta2dpd_state *st, int hfd, uint8_t want_evt, u
     hdr = (ng_hci_event_pkt_t *)buf;
     if (hdr->type != NG_HCI_EVENT_PKT)
       continue;
+    if ((size_t)n < sizeof(*hdr) + (size_t)hdr->length)
+      continue;
 
     if (hdr->event == NG_HCI_EVENT_COMMAND_STATUS) {
-      ng_hci_command_status_ep *ep = (ng_hci_command_status_ep *)(hdr + 1);
-      if (ep->status != 0) {
+      ng_hci_command_status_ep *ep;
+
+      if ((size_t)hdr->length < sizeof(*ep))
+        continue;
+      ep = (ng_hci_command_status_ep *)(hdr + 1);
+      if (le16toh(ep->opcode) == want_opcode && ep->status != 0) {
         *out_status = ep->status;
         return -1;
       }
     } else if (hdr->event == NG_HCI_EVENT_DISCON_COMPL) {
-      ng_hci_discon_compl_ep *ep = (ng_hci_discon_compl_ep *)(hdr + 1);
+      ng_hci_discon_compl_ep *ep;
+
+      if ((size_t)hdr->length < sizeof(*ep))
+        continue;
+      ep = (ng_hci_discon_compl_ep *)(hdr + 1);
       if (le16toh(ep->con_handle) == handle)
         return -1;
     } else if (hdr->event == want_evt && want_evt == NG_HCI_EVENT_AUTH_COMPL) {
-      ng_hci_auth_compl_ep *ep = (ng_hci_auth_compl_ep *)(hdr + 1);
+      ng_hci_auth_compl_ep *ep;
+
+      if ((size_t)hdr->length < sizeof(*ep))
+        continue;
+      ep = (ng_hci_auth_compl_ep *)(hdr + 1);
       if (le16toh(ep->con_handle) == handle) {
         *out_status = ep->status;
         return 0;
       }
     } else if (hdr->event == want_evt && want_evt == NG_HCI_EVENT_ENCRYPTION_CHANGE) {
-      ng_hci_encryption_change_ep *ep = (ng_hci_encryption_change_ep *)(hdr + 1);
+      ng_hci_encryption_change_ep *ep;
+
+      if ((size_t)hdr->length < sizeof(*ep))
+        continue;
+      ep = (ng_hci_encryption_change_ep *)(hdr + 1);
       if (le16toh(ep->con_handle) == handle) {
         *out_status = ep->status;
         if (out_enc != NULL)
@@ -216,7 +234,10 @@ int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st) {
     if (bt_devsend(hfd, NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL, NG_HCI_OCF_AUTH_REQ), &acp,
                    sizeof(acp))
             < 0
-        || wait_hci_event(st, hfd, NG_HCI_EVENT_AUTH_COMPL, found.con_handle, &status, NULL) < 0
+        || wait_hci_event(st, hfd, NG_HCI_EVENT_AUTH_COMPL,
+                          NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL, NG_HCI_OCF_AUTH_REQ),
+                          found.con_handle, &status, NULL)
+               < 0
         || status != 0) {
       bta2dpd_log(0, "ACL Authentication_Requested failed: status=%#x\n", status);
       close(hold_fd);
@@ -229,7 +250,9 @@ int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st) {
     if (bt_devsend(hfd, NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL, NG_HCI_OCF_SET_CON_ENCRYPTION), &ecp,
                    sizeof(ecp))
             < 0
-        || wait_hci_event(st, hfd, NG_HCI_EVENT_ENCRYPTION_CHANGE, found.con_handle, &status, &enc)
+        || wait_hci_event(st, hfd, NG_HCI_EVENT_ENCRYPTION_CHANGE,
+                          NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL, NG_HCI_OCF_SET_CON_ENCRYPTION),
+                          found.con_handle, &status, &enc)
                < 0
         || status != 0 || enc == 0) {
       bta2dpd_log(0, "ACL Set_Connection_Encryption failed: status=%#x enc=%u\n", status, enc);

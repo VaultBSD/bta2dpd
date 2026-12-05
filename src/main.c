@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
     usage();
 
   bta2dpd_set_verbose(g_state.cfg.verbose);
-  g_state.active_rate = g_state.cfg.sample_rate;
+  atomic_store(&g_state.active_rate, g_state.cfg.sample_rate);
 
   if (bt_devaddr(g_state.cfg.hci_node, &g_state.local_bdaddr) < 0)
     err(1, "bt_devaddr(%s)", g_state.cfg.hci_node);
@@ -57,8 +57,16 @@ int main(int argc, char **argv) {
       err(1, "daemon");
   }
 
-  signal(SIGINT, on_signal);
-  signal(SIGTERM, on_signal);
+  struct sigaction sa;
+
+  memset(&sa, 0, sizeof(sa));
+  sigemptyset(&sa.sa_mask);
+  sa.sa_handler = on_signal;
+  sa.sa_flags = 0;
+  if (sigaction(SIGINT, &sa, NULL) < 0)
+    err(1, "sigaction(SIGINT)");
+  if (sigaction(SIGTERM, &sa, NULL) < 0)
+    err(1, "sigaction(SIGTERM)");
   signal(SIGPIPE, SIG_IGN);
 
   if (bta2dpd_audio_init(&g_state) < 0) {
@@ -117,7 +125,7 @@ int main(int argc, char **argv) {
         sel_cfg.bitrate = max_bps;
     }
 
-    g_state.active_rate = sel_cfg.sample_rate;
+    atomic_store(&g_state.active_rate, sel_cfg.sample_rate);
     g_state.active_codec = sel_cfg.codec_type;
 
     bta2dpd_log(0, "A2DP connected: codec=%s rate=%u ch=%u %s=%u omtu=%u\n",
