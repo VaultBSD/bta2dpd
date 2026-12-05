@@ -1,0 +1,19 @@
+option('tests',
+  type: 'boolean',
+  value: true,
+  description: 'Build and register unit, integration, and threading tests')
+
+option('coverage',
+  type: 'boolean',
+  value: false,
+  description: 'Enable LLVM source-based code coverage instrumentation')
+
+option('msan',
+  type: 'boolean',
+  value: false,
+  description: 'Enable MemorySanitizer with origin tracking on pure C11 core library')
+
+option('fuzz',
+  type: 'boolean',
+  value: false,
+  description: 'Build Clang libFuzzer targets')

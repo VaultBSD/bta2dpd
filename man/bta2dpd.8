@@ -1,0 +1,76 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Copyright (c) 2026 Vasyl
+.\"
+.Dd December 5, 2026
+.Dt BTA2DPD 8
+.Os
+.Sh NAME
+.Nm bta2dpd
+.Nd Bluetooth A2DP Source audio daemon
+.Sh SYNOPSIS
+.Nm
+.Fl d Ar bdaddr
+.Op Fl u Ar hci_node
+.Op Fl b Ar ubt_node
+.Op Fl c Ar aac|sbc|auto
+.Op Fl q Ar low|medium|high
+.Op Fl r Ar 44100|48000
+.Op Fl n Ar dsp_name
+.Op Fl k
+.Op Fl f
+.Op Fl v
+.Sh DESCRIPTION
+The
+.Nm
+daemon implements a Bluetooth Advanced Audio Distribution Profile (A2DP)
+Source using AVDTP 1.3 over L2CAP PSM 25 and exposes a stereo playback
+OSS device (by default
+.Pa /dev/dsp.bta2dp
+and
+.Pa /dev/mixer.bta2dp )
+via
+.Xr cuse 3 .
+.Sh OPTIONS
+.Bl -tag -width indent
+.It Fl d Ar bdaddr
+Remote Bluetooth device address (required).
+.It Fl u Ar hci_node
+Local Netgraph HCI node name (default:
+.Dq ubt0hci ) .
+.It Fl b Ar ubt_node
+Optional USB Bluetooth device node name (default:
+.Dq ubt0 ) .
+.It Fl c Ar aac|sbc|auto
+Preferred audio codec:
+.Dq aac
+(MPEG-4 AAC-LC over LATM),
+.Dq sbc
+(Subband Codec), or
+.Dq auto
+(prefer AAC with automatic fallback to SBC; default).
+.It Fl q Ar low|medium|high
+Audio quality preset:
+.Dq low
+(128 kbps AAC / bitpool 30 SBC),
+.Dq medium
+(192 kbps AAC / bitpool 40 SBC), or
+.Dq high
+(256 kbps AAC / bitpool 53 SBC; default).
+.It Fl r Ar 44100|48000
+Preferred PCM sample rate in Hz (default: 48000).
+.It Fl n Ar dsp_name
+OSS device name under
+.Pa /dev
+(default:
+.Dq dsp.bta2dp ) .
+.It Fl k
+Manage device symlinks.
+.It Fl f
+Run in the foreground.
+.It Fl v
+Enable verbose diagnostic logging.
+.El
+.Sh SEE ALSO
+.Xr bthfpd 8 ,
+.Xr cuse 3

@@ -1,0 +1,572 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vasyl
+ * All rights reserved.
+ */
+
+#include <assert.h>
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "avdtp_session.h"
+
+static void sleep_ms(long ms) {
+  struct timespec req = {ms / 1000L, (ms % 1000L) * 1000000L};
+  (void)nanosleep(&req, NULL);
+}
+
+static void stop_peer(pthread_t peer_th, int local_fd, int peer_fd) {
+  close(local_fd);
+  shutdown(peer_fd, SHUT_RDWR);
+  pthread_join(peer_th, NULL);
+  close(peer_fd);
+}
+
+struct sim_peer_cfg {
+  int sig_fd;
+  bool offer_aac;
+  bool fail_get_all_caps;
+  bool fail_all_caps;
+  bool empty_discover;
+  bool only_src_discover;
+  bool reject_set_config;
+  bool reject_start;
+  bool send_bad_rx;
+  bool send_peer_suspend_resume_then_close;
+  bool abort_on_open;
+  bool reject_discover;
+  bool send_peer_cmd_during_discover;
+};
+
+static void send_accept_with_payload(int fd, uint8_t lbl, uint8_t sig_id, const uint8_t *pl,
+                                     size_t plen) {
+  uint8_t buf[256];
+
+  assert(2U + plen <= sizeof(buf));
+  buf[0] = (uint8_t)((lbl << 4) | AVDTP_MSG_RESPONSE_ACCEPT);
+  buf[1] = sig_id;
+  if (plen > 0U && pl != NULL) {
+    memcpy(buf + 2, pl, plen);
+  }
+  (void)send(fd, buf, 2U + plen, MSG_EOR);
+}
+
+static void send_reject(int fd, uint8_t lbl, uint8_t sig_id, uint8_t err) {
+  uint8_t buf[3];
+
+  buf[0] = (uint8_t)((lbl << 4) | AVDTP_MSG_RESPONSE_REJECT);
+  buf[1] = sig_id;
+  buf[2] = err;
+  (void)send(fd, buf, sizeof(buf), MSG_EOR);
+}
+
+static void *sim_peer_thread(void *arg) {
+  const struct sim_peer_cfg *pc = (const struct sim_peer_cfg *)arg;
+  int stream_starts_seen = 0;
+
+  for (;;) {
+    uint8_t rx[512];
+    ssize_t n = recv(pc->sig_fd, rx, sizeof(rx), 0);
+    uint8_t lbl;
+    uint8_t mtype;
+    uint8_t sig_id;
+
+    if (n <= 0) {
+      break;
+    }
+    if (n < 2) {
+      continue;
+    }
+    lbl = (uint8_t)((rx[0] >> 4) & 0x0FU);
+    mtype = (uint8_t)(rx[0] & 0x03U);
+    sig_id = (uint8_t)(rx[1] & 0x3FU);
+    if (mtype != AVDTP_MSG_COMMAND) {
+      continue;
+    }
+
+    switch (sig_id) {
+    case AVDTP_DISCOVER: {
+      if (pc->reject_discover) {
+        send_reject(pc->sig_fd, lbl, sig_id, AVDTP_ERR_BAD_STATE);
+        break;
+      }
+      if (pc->send_bad_rx) {
+        uint8_t bad = 0x00;
+        (void)send(pc->sig_fd, &bad, 1, MSG_EOR);
+        break;
+      }
+      if (pc->empty_discover) {
+        send_accept_with_payload(pc->sig_fd, lbl, sig_id, NULL, 0);
+        break;
+      }
+      if (pc->only_src_discover) {
+        uint8_t src_only[] = {
+            (1 << 2),
+            (AVDTP_MEDIA_AUDIO << 4) | (AVDTP_TSEP_SRC << 3),
+        };
+        send_accept_with_payload(pc->sig_fd, lbl, sig_id, src_only, sizeof(src_only));
+        break;
+      }
+      if (pc->send_peer_cmd_during_discover) {
+        uint8_t bogus[2] = {(15 << 4) | AVDTP_MSG_RESPONSE_ACCEPT, AVDTP_OPEN};
+        uint8_t delay[2] = {(7 << 4) | AVDTP_MSG_COMMAND, AVDTP_DELAYREPORT};
+        uint8_t p1[] = {(uint8_t)((lbl << 4) | (AVDTP_PKT_START << 2) | AVDTP_MSG_RESPONSE_ACCEPT),
+                        2, sig_id, (1 << 2), (AVDTP_MEDIA_AUDIO << 4) | (AVDTP_TSEP_SNK << 3)};
+        uint8_t p2[] = {(uint8_t)((lbl << 4) | (AVDTP_PKT_END << 2) | AVDTP_MSG_RESPONSE_ACCEPT),
+                        (2 << 2), (AVDTP_MEDIA_AUDIO << 4) | (AVDTP_TSEP_SNK << 3)};
+
+        (void)send(pc->sig_fd, bogus, sizeof(bogus), MSG_EOR);
+        (void)send(pc->sig_fd, delay, sizeof(delay), MSG_EOR);
+        (void)send(pc->sig_fd, p1, sizeof(p1), MSG_EOR);
+        (void)send(pc->sig_fd, p2, sizeof(p2), MSG_EOR);
+        break;
+      }
+      {
+        uint8_t disc[] = {
+            (1 << 2),
+            (AVDTP_MEDIA_AUDIO << 4) | (AVDTP_TSEP_SNK << 3),
+            (2 << 2),
+            (AVDTP_MEDIA_AUDIO << 4) | (AVDTP_TSEP_SNK << 3),
+        };
+        send_accept_with_payload(pc->sig_fd, lbl, sig_id, disc, sizeof(disc));
+      }
+      break;
+    }
+    case AVDTP_GET_ALL_CAPABILITIES:
+      if (pc->fail_get_all_caps || pc->fail_all_caps) {
+        send_reject(pc->sig_fd, lbl, sig_id, AVDTP_ERR_NOT_SUPPORTED_CMD);
+        break;
+      }
+      /* FALLTHROUGH */
+    case AVDTP_GET_CAPABILITIES: {
+      if (pc->fail_all_caps) {
+        send_reject(pc->sig_fd, lbl, sig_id, AVDTP_ERR_NOT_SUPPORTED_CMD);
+        break;
+      }
+      uint8_t seid = (uint8_t)((n >= 3) ? ((rx[2] >> 2) & 0x3FU) : 1U);
+      if (seid == 2 && pc->offer_aac) {
+        uint8_t aac[] = {AVDTP_CAT_MEDIA_TRANSPORT,
+                         0,
+                         AVDTP_CAT_MEDIA_CODEC,
+                         8,
+                         0x00,
+                         A2DP_CODEC_AAC,
+                         A2DP_AAC_OBJ_MPEG4_LC,
+                         A2DP_AAC_FREQ1_44100,
+                         A2DP_AAC_FREQ2_48000 | A2DP_AAC_CH_2,
+                         A2DP_AAC_VBR | 0x04,
+                         0x00,
+                         0x00};
+        send_accept_with_payload(pc->sig_fd, lbl, sig_id, aac, sizeof(aac));
+      } else {
+        uint8_t sbc[] = {AVDTP_CAT_MEDIA_TRANSPORT,
+                         0,
+                         AVDTP_CAT_MEDIA_CODEC,
+                         6,
+                         0x00,
+                         A2DP_CODEC_SBC,
+                         A2DP_SBC_FREQ_48000 | A2DP_SBC_MODE_JOINT_STEREO,
+                         A2DP_SBC_BLK_16 | A2DP_SBC_SB_8 | A2DP_SBC_AM_LOUDNESS,
+                         2,
+                         53};
+        send_accept_with_payload(pc->sig_fd, lbl, sig_id, sbc, sizeof(sbc));
+      }
+      break;
+    }
+    case AVDTP_SET_CONFIGURATION:
+      if (pc->reject_set_config) {
+        send_reject(pc->sig_fd, lbl, sig_id, AVDTP_ERR_SEP_IN_USE);
+        break;
+      }
+      send_accept_with_payload(pc->sig_fd, lbl, sig_id, NULL, 0);
+      break;
+    case AVDTP_OPEN:
+      if (pc->abort_on_open) {
+        uint8_t ab[3] = {(9 << 4) | AVDTP_MSG_COMMAND, AVDTP_ABORT, 0x04};
+        (void)send(pc->sig_fd, ab, sizeof(ab), MSG_EOR);
+        break;
+      }
+      send_accept_with_payload(pc->sig_fd, lbl, sig_id, NULL, 0);
+      break;
+    case AVDTP_START:
+      if (pc->reject_start) {
+        send_reject(pc->sig_fd, lbl, sig_id, AVDTP_ERR_BAD_STATE);
+        break;
+      }
+      send_accept_with_payload(pc->sig_fd, lbl, sig_id, NULL, 0);
+      stream_starts_seen++;
+      if (pc->send_peer_suspend_resume_then_close && stream_starts_seen == 2) {
+        /* Peer initiates SUSPEND -> START -> unknown cmd -> CLOSE */
+        uint8_t cmd[3];
+        sleep_ms(40);
+        cmd[0] = (10 << 4) | AVDTP_MSG_COMMAND;
+        cmd[1] = AVDTP_SUSPEND;
+        cmd[2] = 0x04;
+        (void)send(pc->sig_fd, cmd, sizeof(cmd), MSG_EOR);
+        sleep_ms(10);
+        cmd[0] = (11 << 4) | AVDTP_MSG_COMMAND;
+        cmd[1] = AVDTP_START;
+        (void)send(pc->sig_fd, cmd, sizeof(cmd), MSG_EOR);
+        sleep_ms(10);
+        cmd[0] = (12 << 4) | AVDTP_MSG_COMMAND;
+        cmd[1] = AVDTP_SECURITY_CONTROL;
+        (void)send(pc->sig_fd, cmd, 2, MSG_EOR);
+        sleep_ms(30);
+        cmd[0] = (13 << 4) | AVDTP_MSG_COMMAND;
+        cmd[1] = AVDTP_CLOSE;
+        (void)send(pc->sig_fd, cmd, sizeof(cmd), MSG_EOR);
+      }
+      break;
+    case AVDTP_SUSPEND:
+    case AVDTP_CLOSE:
+    case AVDTP_ABORT:
+      send_accept_with_payload(pc->sig_fd, lbl, sig_id, NULL, 0);
+      break;
+    default:
+      break;
+    }
+  }
+  return NULL;
+}
+
+static size_t drain_media(int fd, uint8_t *first_pkt, size_t cap, size_t *first_len) {
+  size_t count = 0;
+
+  for (;;) {
+    struct pollfd pfd = {fd, POLLIN, 0};
+    uint8_t buf[2048];
+    ssize_t n;
+
+    if (poll(&pfd, 1, 0) <= 0) {
+      break;
+    }
+    n = recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0) {
+      break;
+    }
+    if (count == 0U && first_pkt != NULL && (size_t)n <= cap) {
+      memcpy(first_pkt, buf, (size_t)n);
+      *first_len = (size_t)n;
+    }
+    count++;
+  }
+  return count;
+}
+
+static void push_pcm_frames(struct bta2dpd_state *st, size_t nframes) {
+  int16_t chunk[256 * 2];
+
+  for (size_t i = 0; i < 256U; i++) {
+    chunk[i * 2U] = (int16_t)((i * 123) % 10000);
+    chunk[i * 2U + 1U] = (int16_t)(-((i * 123) % 10000));
+  }
+  pthread_mutex_lock(&st->audio_mtx);
+  while (nframes > 0U) {
+    size_t step = (nframes > 256U) ? 256U : nframes;
+    bta2dpd_ring_push(&st->tx_ring, chunk, step);
+    nframes -= step;
+  }
+  pthread_mutex_unlock(&st->audio_mtx);
+}
+
+struct session_driver_ctx {
+  struct bta2dpd_state *st;
+  bool stop_via_running;
+  int sleep_before_idle_ms;
+  int sleep_before_stop_ms;
+};
+
+static void *session_driver_fn(void *arg) {
+  struct session_driver_ctx *d = (struct session_driver_ctx *)arg;
+
+  sleep_ms(d->sleep_before_idle_ms);
+  pthread_mutex_lock(&d->st->lock);
+  d->st->open_clients = 0;
+  pthread_mutex_unlock(&d->st->lock);
+  sleep_ms(d->sleep_before_stop_ms);
+  if (d->stop_via_running) {
+    atomic_store(&d->st->running, 0);
+  }
+  return NULL;
+}
+
+static void run_e2e_variant(bool offer_aac) {
+  struct bta2dpd_state st;
+  struct avdtp_session sess;
+  struct a2dp_selected_config sel;
+  struct sim_peer_cfg pc;
+  struct session_driver_ctx drv;
+  pthread_t peer_th;
+  pthread_t drv_th;
+  int sig_pair[2];
+  int med_pair[2];
+  uint8_t first_pkt[2048];
+  size_t first_len = 0;
+  size_t pkts;
+
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, med_pair) == 0);
+  assert(bta2dpd_state_init(&st) == 0);
+  st.cfg.codec_pref = offer_aac ? A2DP_CODEC_PREF_AAC : A2DP_CODEC_PREF_SBC;
+  st.idle_suspend_us = 35000L;
+
+  memset(&pc, 0, sizeof(pc));
+  pc.sig_fd = sig_pair[1];
+  pc.offer_aac = offer_aac;
+  pc.fail_get_all_caps = !offer_aac;
+  pc.send_peer_cmd_during_discover = !offer_aac;
+  assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+  avdtp_session_init(&sess);
+  assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+  if (offer_aac && a2dp_codec_aac_supported()) {
+    assert(sel.codec_type == A2DP_CODEC_AAC);
+  } else {
+    assert(sel.codec_type == A2DP_CODEC_SBC);
+  }
+
+  pthread_mutex_lock(&st.lock);
+  st.open_clients = 1;
+  pthread_mutex_unlock(&st.lock);
+  push_pcm_frames(&st, sel.codec_type == A2DP_CODEC_SBC ? 3840U : 6000U);
+
+  drv.st = &st;
+  drv.stop_via_running = true;
+  drv.sleep_before_idle_ms = 140;
+  drv.sleep_before_stop_ms = 120;
+  assert(pthread_create(&drv_th, NULL, session_driver_fn, &drv) == 0);
+
+  bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], offer_aac ? 672U : 4000U, &sess, &sel);
+
+  pthread_join(drv_th, NULL);
+  pkts = drain_media(med_pair[1], first_pkt, sizeof(first_pkt), &first_len);
+  assert(pkts >= 1U && first_len > A2DP_RTP_HEADER_BYTES);
+  assert(first_pkt[0] == 0x80U);
+
+  stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+  close(med_pair[0]);
+  close(med_pair[1]);
+  bta2dpd_state_destroy(&st);
+}
+
+static void *peer_suspend_resume_driver(void *arg) {
+  struct bta2dpd_state *st = (struct bta2dpd_state *)arg;
+
+  sleep_ms(120);
+  pthread_mutex_lock(&st->lock);
+  st->open_clients = 0;
+  pthread_mutex_unlock(&st->lock);
+  sleep_ms(90);
+  pthread_mutex_lock(&st->lock);
+  st->open_clients = 1;
+  pthread_mutex_unlock(&st->lock);
+  sleep_ms(200);
+  atomic_store(&st->running, 0);
+  return NULL;
+}
+
+static void test_peer_suspend_start_close_flow(void) {
+  struct bta2dpd_state st;
+  struct avdtp_session sess;
+  struct a2dp_selected_config sel;
+  struct sim_peer_cfg pc;
+  pthread_t peer_th;
+  pthread_t drv_th;
+  int sig_pair[2];
+  int med_pair[2];
+  uint8_t first_pkt[2048];
+  size_t first_len = 0;
+
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, med_pair) == 0);
+  assert(bta2dpd_state_init(&st) == 0);
+  st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+  st.idle_suspend_us = 35000L;
+
+  memset(&pc, 0, sizeof(pc));
+  pc.sig_fd = sig_pair[1];
+  pc.offer_aac = false;
+  pc.send_peer_suspend_resume_then_close = true;
+  assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+  avdtp_session_init(&sess);
+  assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+  pthread_mutex_lock(&st.lock);
+  st.open_clients = 1;
+  pthread_mutex_unlock(&st.lock);
+  push_pcm_frames(&st, 2200U);
+
+  assert(pthread_create(&drv_th, NULL, peer_suspend_resume_driver, &st) == 0);
+  bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+  pthread_join(drv_th, NULL);
+
+  assert(drain_media(med_pair[1], first_pkt, sizeof(first_pkt), &first_len) >= 1U);
+  stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+  close(med_pair[0]);
+  close(med_pair[1]);
+  bta2dpd_state_destroy(&st);
+}
+
+static void test_setup_error_paths(void) {
+  struct bta2dpd_state st;
+  struct avdtp_session sess;
+  struct a2dp_selected_config sel;
+  struct sim_peer_cfg pc;
+  pthread_t peer_th;
+  int sig_pair[2];
+
+  assert(bta2dpd_state_init(NULL) == -1);
+  bta2dpd_state_destroy(NULL);
+  assert(bta2dpd_setup_avdtp_stream(NULL, -1, NULL, NULL) == -1);
+  bta2dpd_run_a2dp_session(NULL, -1, -1, 0, NULL, NULL);
+
+  /* DISCOVER reject */
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  assert(bta2dpd_state_init(&st) == 0);
+  memset(&pc, 0, sizeof(pc));
+  pc.sig_fd = sig_pair[1];
+  pc.reject_discover = true;
+  assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+  avdtp_session_init(&sess);
+  assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == -1);
+  stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+
+  /* DISCOVER empty endpoints, SRC-only endpoints, cap rejection, set_config reject, bad RX */
+  for (int mode = 0; mode < 5; mode++) {
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    pc.empty_discover = (mode == 0);
+    pc.only_src_discover = (mode == 1);
+    pc.fail_all_caps = (mode == 1 || mode == 2);
+    pc.reject_set_config = (mode == 3);
+    pc.send_bad_rx = (mode == 4);
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == -1);
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+  }
+
+  /* Transact timeout & peer EOF paths */
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  st.transact_timeout_ms = 60;
+  avdtp_session_init(&sess);
+  {
+    uint8_t cmd[2];
+    int clen = avdtp_build_discover(1, cmd, sizeof(cmd));
+    assert(clen == 2);
+    assert(bta2dpd_avdtp_transact(&st, sig_pair[0], &sess, cmd, (size_t)clen, 1, AVDTP_DISCOVER,
+                                  NULL, 0, NULL, NULL)
+           == -1);
+    close(sig_pair[1]);
+    assert(bta2dpd_avdtp_transact(&st, sig_pair[0], &sess, cmd, (size_t)clen, 1, AVDTP_DISCOVER,
+                                  NULL, 0, NULL, NULL)
+           == -1);
+  }
+  close(sig_pair[0]);
+  st.transact_timeout_ms = 5000;
+
+  /* START reject + tiny OMTU + codec init failure inside run_a2dp_session */
+  {
+    struct a2dp_selected_config bad_cfg;
+    int med_pair[2];
+
+    memset(&bad_cfg, 0, sizeof(bad_cfg));
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, med_pair) == 0);
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 64, &sess, &bad_cfg);
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    pc.reject_start = true;
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 64, &sess, &sel);
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[0]);
+    close(med_pair[1]);
+  }
+
+  /* ABORT command received while waiting for OPEN */
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  memset(&pc, 0, sizeof(pc));
+  pc.sig_fd = sig_pair[1];
+  pc.abort_on_open = true;
+  assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+  avdtp_session_init(&sess);
+  assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == -1);
+  stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+
+  /* Invalid transact args */
+  assert(bta2dpd_avdtp_transact(&st, -1, &sess, (const uint8_t *)"x", 1, 1, 1, NULL, 0, NULL, NULL)
+         == -1);
+  /* Media peer closed mid-stream (ECONNRESET/EPIPE) exits run_a2dp_session cleanly */
+  {
+    int mp[2];
+
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, mp) == 0);
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    pc.offer_aac = false;
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+    close(mp[1]);
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], mp[0], 672U, &sess, &sel);
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(mp[0]);
+  }
+
+  /* Signaling peer closed while AVDTP_STATE_OPEN exits run_a2dp_session on POLLHUP/EOF */
+  {
+    int mp[2];
+
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, mp) == 0);
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    pc.offer_aac = false;
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+    shutdown(sig_pair[1], SHUT_RDWR);
+    pthread_join(peer_th, NULL);
+    close(sig_pair[1]);
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 0;
+    pthread_mutex_unlock(&st.lock);
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], mp[0], 672U, &sess, &sel);
+    close(sig_pair[0]);
+    close(mp[0]);
+    close(mp[1]);
+  }
+
+  bta2dpd_state_destroy(&st);
+}
+
+int main(void) {
+  signal(SIGPIPE, SIG_IGN);
+  run_e2e_variant(false);
+  run_e2e_variant(true);
+  test_peer_suspend_start_close_flow();
+  test_setup_error_paths();
+  puts("test_session_e2e: PASS");
+  return 0;
+}

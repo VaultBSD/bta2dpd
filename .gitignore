@@ -1,0 +1,9 @@
+build*/
+.cache/
+*.profraw
+*.profdata
+*.o
+*.a
+core
+*.core
+vgcore*
