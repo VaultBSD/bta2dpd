@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __FreeBSD__
@@ -27,11 +28,21 @@ static void on_signal(int sig __unused) {
   atomic_store_explicit(&g_state.running, 0, memory_order_relaxed);
 }
 
+static void sleep_interruptible(struct bta2dpd_state *st, int seconds) {
+  for (int i = 0; i < seconds * 10 && atomic_load(&st->running) != 0; i++) {
+    struct timespec req = {0, 100000000L};
+
+    if (nanosleep(&req, NULL) < 0 && errno == EINTR)
+      break;
+  }
+}
+
 static void usage(void) {
   fprintf(stderr, "usage: bta2dpd -d bdaddr [-u hci_node] [-b ubt_node] "
                   "[-c aac|sbc|auto]\n"
                   "               [-q low|medium|high] [-r 44100|48000] "
-                  "[-n dsp_name] [-k] [-f] [-v]\n");
+                  "[-n dsp_name] [-s state_file]\n"
+                  "               [-k] [-f] [-v]\n");
   exit(1);
 }
 
@@ -86,16 +97,16 @@ int main(int argc, char **argv) {
     hold_fd = bta2dpd_ensure_acl_encrypted(&g_state);
     if (hold_fd < 0) {
       bta2dpd_log(1, "ACL encryption setup failed, retrying...\n");
-      sleep(2);
+      sleep_interruptible(&g_state, 2);
       continue;
     }
 
-    sig_fd = bta2dpd_connect_l2cap(&g_state.local_bdaddr, &g_state.cfg.remote_bdaddr, AVDTP_PSM,
-                                   672, &sig_omtu);
+    sig_fd = bta2dpd_connect_l2cap(&g_state, &g_state.local_bdaddr, &g_state.cfg.remote_bdaddr,
+                                   AVDTP_PSM, 672, &sig_omtu);
     close(hold_fd);
     if (sig_fd < 0) {
       bta2dpd_log(1, "L2CAP AVDTP connect failed: %s\n", strerror(errno));
-      sleep(2);
+      sleep_interruptible(&g_state, 2);
       continue;
     }
     g_state.sig_fd = sig_fd;
@@ -104,29 +115,39 @@ int main(int argc, char **argv) {
     if (bta2dpd_setup_avdtp_stream(&g_state, sig_fd, &sess, &sel_cfg) < 0) {
       close(sig_fd);
       g_state.sig_fd = -1;
-      sleep(2);
+      sleep_interruptible(&g_state, 2);
       continue;
     }
 
-    media_fd = bta2dpd_connect_l2cap(&g_state.local_bdaddr, &g_state.cfg.remote_bdaddr, AVDTP_PSM,
-                                     1024, &media_omtu);
+    media_fd = bta2dpd_connect_l2cap(&g_state, &g_state.local_bdaddr, &g_state.cfg.remote_bdaddr,
+                                     AVDTP_PSM, 1024, &media_omtu);
     if (media_fd < 0) {
       bta2dpd_log(0, "L2CAP media connect failed: %s\n", strerror(errno));
       close(sig_fd);
       g_state.sig_fd = -1;
-      sleep(2);
+      sleep_interruptible(&g_state, 2);
       continue;
     }
     g_state.media_fd = media_fd;
 
-    if (sel_cfg.codec_type == A2DP_CODEC_AAC && media_omtu > 128 && media_omtu < 768) {
-      uint32_t max_bps = (uint32_t)(media_omtu - 80U) * 8U * sel_cfg.sample_rate / 1024U;
-      if (sel_cfg.bitrate > max_bps)
-        sel_cfg.bitrate = max_bps;
+    if (sel_cfg.codec_type == A2DP_CODEC_AAC) {
+      if (media_omtu > 128U) {
+        uint32_t max_bps = (uint32_t)(media_omtu - 80U) * 8U * sel_cfg.sample_rate / 1024U;
+        if (sel_cfg.bitrate > max_bps)
+          sel_cfg.bitrate = max_bps;
+      } else {
+        uint32_t min_bps = 32000U;
+        if (sel_cfg.bitrate > min_bps)
+          sel_cfg.bitrate = min_bps;
+      }
     }
 
     atomic_store(&g_state.active_rate, sel_cfg.sample_rate);
     g_state.active_codec = sel_cfg.codec_type;
+    if (bta2dpd_write_state_file(g_state.cfg.state_file, &sel_cfg) < 0) {
+      bta2dpd_log(1, "failed to write state file %s: %s\n", g_state.cfg.state_file,
+                  strerror(errno));
+    }
 
     bta2dpd_log(0, "A2DP connected: codec=%s rate=%u ch=%u %s=%u omtu=%u\n",
                 (sel_cfg.codec_type == A2DP_CODEC_AAC) ? "AAC-LC" : "SBC", sel_cfg.sample_rate,
@@ -137,15 +158,17 @@ int main(int argc, char **argv) {
 
     bta2dpd_run_a2dp_session(&g_state, sig_fd, media_fd, media_omtu, &sess, &sel_cfg);
 
+    bta2dpd_remove_state_file(g_state.cfg.state_file);
     close(media_fd);
     close(sig_fd);
     g_state.media_fd = -1;
     g_state.sig_fd = -1;
     bta2dpd_log(0, "A2DP disconnected\n");
     if (atomic_load(&g_state.running) != 0)
-      sleep(1);
+      sleep_interruptible(&g_state, 1);
   }
 
+  bta2dpd_remove_state_file(g_state.cfg.state_file);
   bta2dpd_audio_shutdown(&g_state);
   bta2dpd_state_destroy(&g_state);
   return 0;

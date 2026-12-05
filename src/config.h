@@ -34,6 +34,7 @@ struct bta2dpd_config {
   char hci_node[32];
   char ubt_node[32];
   char dsp_name[64];
+  char state_file[256];
   enum a2dp_codec_pref codec_pref;
   enum a2dp_quality quality;
   uint32_t sample_rate;
@@ -50,6 +51,8 @@ int bta2dpd_parse_quality(const char *str, enum a2dp_quality *out);
 int bta2dpd_parse_sample_rate(const char *str, uint32_t *out);
 void bta2dpd_config_init(struct bta2dpd_config *cfg);
 int bta2dpd_parse_args(struct bta2dpd_config *cfg, int argc, char *const *argv, bool *has_addr_out);
+int bta2dpd_write_state_file(const char *path, const struct a2dp_selected_config *cfg);
+void bta2dpd_remove_state_file(const char *path);
 
 void bta2dpd_timespec_add_ns(struct timespec *ts, long ns);
 long bta2dpd_timespec_diff_us(const struct timespec *a, const struct timespec *b);

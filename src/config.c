@@ -9,12 +9,14 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static _Atomic bool g_verbose = false;
@@ -197,7 +199,7 @@ int bta2dpd_parse_args(struct bta2dpd_config *cfg, int argc, char *const *argv,
   opterr = 0;
   optind = 1;
 
-  while ((ch = getopt(argc, argv, "d:u:b:c:q:r:n:kfvh")) != -1) {
+  while ((ch = getopt(argc, argv, "d:u:b:c:q:r:n:s:kfvh")) != -1) {
     switch (ch) {
     case 'd':
       if (!bta2dpd_parse_bdaddr(optarg, &cfg->remote_bdaddr)) {
@@ -232,6 +234,9 @@ int bta2dpd_parse_args(struct bta2dpd_config *cfg, int argc, char *const *argv,
       break;
     case 'n':
       bta2dpd_copy_str(cfg->dsp_name, optarg, sizeof(cfg->dsp_name));
+      break;
+    case 's':
+      bta2dpd_copy_str(cfg->state_file, optarg, sizeof(cfg->state_file));
       break;
     case 'k':
       cfg->manage_symlink = true;
@@ -281,4 +286,56 @@ long bta2dpd_timespec_diff_us(const struct timespec *a, const struct timespec *b
     return 0L;
   }
   return (long)(a->tv_sec - b->tv_sec) * 1000000L + (a->tv_nsec - b->tv_nsec) / 1000L;
+}
+
+int bta2dpd_write_state_file(const char *path, const struct a2dp_selected_config *cfg) {
+  char tmp_path[512];
+  const char *codec_str;
+  int tmp_len;
+  int fd;
+
+  if (path == NULL || path[0] == '\0') {
+    return 0;
+  }
+  if (cfg == NULL) {
+    return -1;
+  }
+  if (cfg->codec_type == A2DP_CODEC_AAC) {
+    codec_str = "aac";
+  } else if (cfg->codec_type == A2DP_CODEC_SBC) {
+    codec_str = "sbc";
+  } else {
+    return -1;
+  }
+
+  tmp_len = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
+  if (tmp_len < 0 || (size_t)tmp_len >= sizeof(tmp_path)) {
+    return -1;
+  }
+
+  (void)unlink(tmp_path);
+  fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (fd < 0) {
+    return -1;
+  }
+  if (dprintf(fd, "codec=%s\nsample_rate=%u\nchannels=%u\n", codec_str, cfg->sample_rate,
+              (unsigned int)cfg->channels)
+          < 0
+      || fchmod(fd, 0644) < 0) {
+    (void)close(fd);
+    (void)unlink(tmp_path);
+    return -1;
+  }
+  if (close(fd) < 0 || rename(tmp_path, path) < 0) {
+    (void)unlink(tmp_path);
+    return -1;
+  }
+  return 0;
+}
+
+void bta2dpd_remove_state_file(const char *path) {
+  if (path == NULL || path[0] == '\0') {
+    return;
+  }
+  (void)unlink(path);
 }

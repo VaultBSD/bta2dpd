@@ -21,6 +21,8 @@ int bta2dpd_avdtp_transact(struct bta2dpd_state *st, int sig_fd, struct avdtp_se
 int bta2dpd_setup_avdtp_stream(struct bta2dpd_state *st, int sig_fd, struct avdtp_session *sess,
                                struct a2dp_selected_config *sel_cfg);
 
+int bta2dpd_send_media_packet(int media_fd, const uint8_t *pkt, size_t pkt_len);
+
 void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd,
                               uint16_t media_omtu, struct avdtp_session *sess,
                               const struct a2dp_selected_config *cfg);

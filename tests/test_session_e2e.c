@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -340,7 +341,7 @@ static void run_e2e_variant(bool offer_aac) {
 
   drv.st = &st;
   drv.stop_via_running = true;
-  drv.sleep_before_idle_ms = 140;
+  drv.sleep_before_idle_ms = 180;
   drv.sleep_before_stop_ms = 120;
   assert(pthread_create(&drv_th, NULL, session_driver_fn, &drv) == 0);
 
@@ -561,12 +562,62 @@ static void test_setup_error_paths(void) {
   bta2dpd_state_destroy(&st);
 }
 
+static void test_send_media_packet_resilience(void) {
+  int mp[2];
+  int dp[2];
+  int sndbuf = 2048;
+  uint8_t small_pkt[16];
+  uint8_t big_pkt[16384];
+  uint8_t rx[32];
+  int flags;
+
+  memset(small_pkt, 0x5A, sizeof(small_pkt));
+  memset(big_pkt, 0xA5, sizeof(big_pkt));
+
+  assert(bta2dpd_send_media_packet(-1, small_pkt, sizeof(small_pkt)) == -1);
+  assert(bta2dpd_send_media_packet(0, NULL, sizeof(small_pkt)) == -1);
+
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, mp) == 0);
+  assert(bta2dpd_send_media_packet(mp[0], small_pkt, 0U) == 0);
+  assert(bta2dpd_send_media_packet(mp[0], small_pkt, sizeof(small_pkt)) == 0);
+  assert(recv(mp[1], rx, sizeof(rx), 0) == (ssize_t)sizeof(small_pkt));
+
+  /* Oversized packet triggering EMSGSIZE must be dropped without failing the session. */
+  assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, dp) == 0);
+  (void)setsockopt(dp[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+  bta2dpd_set_verbose(true);
+  assert(bta2dpd_send_media_packet(dp[0], big_pkt, sizeof(big_pkt)) == 0);
+  bta2dpd_set_verbose(false);
+  assert(bta2dpd_send_media_packet(dp[0], small_pkt, sizeof(small_pkt)) == 0);
+  assert(recv(dp[1], rx, sizeof(rx), 0) == (ssize_t)sizeof(small_pkt));
+  close(dp[0]);
+  close(dp[1]);
+
+  /* Socket remains usable for normal packets after EMSGSIZE drop. */
+  assert(bta2dpd_send_media_packet(mp[0], small_pkt, sizeof(small_pkt)) == 0);
+  assert(recv(mp[1], rx, sizeof(rx), 0) == (ssize_t)sizeof(small_pkt));
+
+  /* EAGAIN on non-blocking socket is tolerated cleanly. */
+  (void)setsockopt(mp[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+  flags = fcntl(mp[0], F_GETFL, 0);
+  assert(flags >= 0 && fcntl(mp[0], F_SETFL, flags | O_NONBLOCK) == 0);
+  for (int i = 0; i < 128; i++) {
+    assert(bta2dpd_send_media_packet(mp[0], big_pkt, 512U) == 0);
+  }
+
+  /* Peer closure (EPIPE) returns -1 so session exits cleanly. */
+  close(mp[1]);
+  assert(bta2dpd_send_media_packet(mp[0], small_pkt, sizeof(small_pkt)) == -1);
+  close(mp[0]);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
   run_e2e_variant(false);
   run_e2e_variant(true);
   test_peer_suspend_start_close_flow();
   test_setup_error_paths();
+  test_send_media_packet_resilience();
   puts("test_session_e2e: PASS");
   return 0;
 }

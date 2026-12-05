@@ -17,6 +17,7 @@
 .Op Fl q Ar low|medium|high
 .Op Fl r Ar 44100|48000
 .Op Fl n Ar dsp_name
+.Op Fl s Ar state_file
 .Op Fl k
 .Op Fl f
 .Op Fl v
@@ -64,6 +65,9 @@ OSS device name under
 .Pa /dev
 (default:
 .Dq dsp.bta2dp ) .
+.It Fl s Ar state_file
+Optional runtime state file path written after AVDTP stream negotiation
+and removed when the stream closes or the daemon exits.
 .It Fl k
 Manage device symlinks.
 .It Fl f

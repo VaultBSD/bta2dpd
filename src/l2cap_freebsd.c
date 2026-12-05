@@ -10,7 +10,9 @@
 #ifdef __FreeBSD__
 
 #include <errno.h>
+#include <fcntl.h>
 #include <netgraph/bluetooth/include/ng_bluetooth.h>
+#include <poll.h>
 #include <string.h>
 #include <sys/endian.h>
 #include <sys/ioctl.h>
@@ -177,6 +179,16 @@ int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st) {
   memset(&l2sa, 0, sizeof(l2sa));
   l2sa.l2cap_len = sizeof(l2sa);
   l2sa.l2cap_family = AF_BLUETOOTH;
+  memcpy(&l2sa.l2cap_bdaddr, &st->local_bdaddr, sizeof(l2sa.l2cap_bdaddr));
+  if (bind(hold_fd, (struct sockaddr *)&l2sa, sizeof(l2sa)) < 0) {
+    close(hold_fd);
+    bt_devclose(hfd);
+    return -1;
+  }
+
+  memset(&l2sa, 0, sizeof(l2sa));
+  l2sa.l2cap_len = sizeof(l2sa);
+  l2sa.l2cap_family = AF_BLUETOOTH;
   memcpy(&l2sa.l2cap_bdaddr, &st->cfg.remote_bdaddr, sizeof(l2sa.l2cap_bdaddr));
   l2sa.l2cap_psm = htole16(NG_L2CAP_PSM_SDP);
   if (connect(hold_fd, (struct sockaddr *)&l2sa, sizeof(l2sa)) < 0 && errno != EINPROGRESS) {
@@ -267,14 +279,18 @@ int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st) {
   return hold_fd;
 }
 
-int bta2dpd_connect_l2cap(const bdaddr_t *local, const bdaddr_t *remote, uint16_t psm,
-                          uint16_t imtu_req, uint16_t *omtu_out) {
+int bta2dpd_connect_l2cap(struct bta2dpd_state *st, const bdaddr_t *local, const bdaddr_t *remote,
+                          uint16_t psm, uint16_t imtu_req, uint16_t *omtu_out) {
   struct sockaddr_l2cap sa;
+  struct timespec start;
+  struct timespec now;
   uint16_t mtu;
   socklen_t optlen;
+  int flags;
   int fd;
+  int rc;
 
-  fd = socket(PF_BLUETOOTH, SOCK_SEQPACKET, BLUETOOTH_PROTO_L2CAP);
+  fd = socket(PF_BLUETOOTH, SOCK_SEQPACKET | SOCK_NONBLOCK, BLUETOOTH_PROTO_L2CAP);
   if (fd < 0)
     return -1;
 
@@ -297,7 +313,68 @@ int bta2dpd_connect_l2cap(const bdaddr_t *local, const bdaddr_t *remote, uint16_
   sa.l2cap_family = AF_BLUETOOTH;
   memcpy(&sa.l2cap_bdaddr, remote, sizeof(sa.l2cap_bdaddr));
   sa.l2cap_psm = htole16(psm);
-  if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+  rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+  if (rc < 0) {
+    bool connected = false;
+
+    if (errno != EINPROGRESS && errno != EINTR) {
+      close(fd);
+      return -1;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (st == NULL || atomic_load(&st->running) != 0) {
+      struct pollfd pfd;
+      int so_err = 0;
+      int r;
+
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      if (bta2dpd_timespec_diff_us(&now, &start) >= 30000000L) {
+        errno = ETIMEDOUT;
+        close(fd);
+        return -1;
+      }
+
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      pfd.revents = 0;
+      r = poll(&pfd, 1, 100);
+      if (r < 0) {
+        if (errno == EINTR)
+          continue;
+        close(fd);
+        return -1;
+      }
+      if (r == 0)
+        continue;
+
+      optlen = sizeof(so_err);
+      if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &optlen) < 0) {
+        close(fd);
+        return -1;
+      }
+      if (so_err != 0) {
+        errno = so_err;
+        close(fd);
+        return -1;
+      }
+      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (pfd.revents & POLLOUT) == 0) {
+        errno = ECONNRESET;
+        close(fd);
+        return -1;
+      }
+      connected = true;
+      break;
+    }
+    if (!connected) {
+      errno = EINTR;
+      close(fd);
+      return -1;
+    }
+  }
+
+  flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
     close(fd);
     return -1;
   }

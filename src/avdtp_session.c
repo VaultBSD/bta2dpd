@@ -335,6 +335,26 @@ static size_t pop_pcm_with_fade(struct bta2dpd_state *st, int16_t *pcm, size_t n
   return got;
 }
 
+int bta2dpd_send_media_packet(int media_fd, const uint8_t *pkt, size_t pkt_len) {
+  if (media_fd < 0 || pkt == NULL) {
+    return -1;
+  }
+  if (pkt_len == 0U) {
+    return 0;
+  }
+  if (send(media_fd, pkt, pkt_len, 0) < 0) {
+    if (errno == ENOBUFS || errno == EAGAIN) {
+      return 0;
+    }
+    if (errno == EMSGSIZE) {
+      bta2dpd_log(1, "dropping oversized media packet (%zu bytes, EMSGSIZE)\n", pkt_len);
+      return 0;
+    }
+    return -1;
+  }
+  return 0;
+}
+
 void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd,
                               uint16_t media_omtu, struct avdtp_session *sess,
                               const struct a2dp_selected_config *cfg) {
@@ -529,8 +549,7 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
       if (total_enc > 0U) {
         int rtp_len = a2dp_rtp_packetize_sbc(&rtp, enc_buf, total_enc, (uint8_t)frames_per_pkt,
                                              (uint32_t)pkt_samples, rtp_buf, sizeof(rtp_buf));
-        if (rtp_len > 0 && send(media_fd, rtp_buf, (size_t)rtp_len, 0) < 0 && errno != ENOBUFS
-            && errno != EAGAIN) {
+        if (rtp_len > 0 && bta2dpd_send_media_packet(media_fd, rtp_buf, (size_t)rtp_len) < 0) {
           break;
         }
       }
@@ -543,8 +562,7 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
         int rtp_len =
             a2dp_rtp_packetize_aac_latm(&rtp, enc_buf, au_len, cfg->sample_rate, cfg->channels,
                                         (uint32_t)pkt_samples, rtp_buf, sizeof(rtp_buf));
-        if (rtp_len > 0 && send(media_fd, rtp_buf, (size_t)rtp_len, 0) < 0 && errno != ENOBUFS
-            && errno != EAGAIN) {
+        if (rtp_len > 0 && bta2dpd_send_media_packet(media_fd, rtp_buf, (size_t)rtp_len) < 0) {
           break;
         }
       }
