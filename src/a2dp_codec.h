@@ -32,6 +32,7 @@ struct a2dp_codec_ctx {
 
 bool a2dp_codec_aac_supported(void);
 uint32_t a2dp_aac_bitrate_for_quality(enum a2dp_quality quality);
+uint32_t a2dp_aac_cap_bitrate(uint32_t bitrate, uint32_t sample_rate, uint16_t media_omtu);
 uint8_t a2dp_sbc_bitpool_for_quality(enum a2dp_quality quality);
 
 int a2dp_codec_init(struct a2dp_codec_ctx *ctx, const struct a2dp_selected_config *cfg);

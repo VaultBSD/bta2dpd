@@ -584,14 +584,13 @@ int a2dp_rtp_packetize_sbc(struct a2dp_rtp_state *rtp, const uint8_t *sbc_frames
   return ((int)total);
 }
 
-int a2dp_rtp_packetize_aac_latm(struct a2dp_rtp_state *rtp, const uint8_t *aac_au, size_t au_len,
-                                uint32_t sample_rate, uint8_t channels, uint32_t samples_in_pkt,
-                                uint8_t *out, size_t out_cap) {
-  uint8_t *latm;
-  size_t bp = 0, latm_bytes, max_latm, rem, i;
+static int build_aac_latm_mux(const uint8_t *aac_au, size_t au_len, uint32_t sample_rate,
+                              uint8_t channels, uint8_t *latm, size_t latm_cap,
+                              size_t *latm_len_out) {
+  size_t bp = 0, max_latm, rem, i;
   uint8_t sf_idx;
 
-  if (rtp == NULL || aac_au == NULL || out == NULL || au_len == 0)
+  if (aac_au == NULL || latm == NULL || latm_len_out == NULL || au_len == 0)
     return (-1);
   if (channels != 1 && channels != 2)
     return (-1);
@@ -608,12 +607,12 @@ int a2dp_rtp_packetize_aac_latm(struct a2dp_rtp_state *rtp, const uint8_t *aac_a
    * 8 * (au_len / 255 + 1 + au_len) bits, rounded up to bytes <=
    * 7 + (au_len / 255) + au_len.
    */
+  if (au_len > latm_cap)
+    return (-1);
   max_latm = 8U + (au_len / 255U) + au_len;
-  if (out_cap < A2DP_RTP_HEADER_BYTES + max_latm)
+  if (latm_cap < max_latm)
     return (-1);
 
-  write_rtp_hdr(rtp, true, out);
-  latm = out + A2DP_RTP_HEADER_BYTES;
   memset(latm, 0, max_latm);
 
   /* AudioMuxElement(muxConfigPresent = 1) */
@@ -647,11 +646,65 @@ int a2dp_rtp_packetize_aac_latm(struct a2dp_rtp_state *rtp, const uint8_t *aac_a
   for (i = 0; i < au_len; i++)
     put_bits_msb(latm, &bp, aac_au[i], 8);
 
-  latm_bytes = (bp + 7U) >> 3;
-  if (A2DP_RTP_HEADER_BYTES + latm_bytes > out_cap)
+  *latm_len_out = (bp + 7U) >> 3;
+  return (0);
+}
+
+int a2dp_rtp_packetize_aac_latm(struct a2dp_rtp_state *rtp, const uint8_t *aac_au, size_t au_len,
+                                uint32_t sample_rate, uint8_t channels, uint32_t samples_in_pkt,
+                                uint8_t *out, size_t out_cap) {
+  size_t latm_bytes = 0;
+
+  if (rtp == NULL || out == NULL || out_cap < A2DP_RTP_HEADER_BYTES)
+    return (-1);
+  if (build_aac_latm_mux(aac_au, au_len, sample_rate, channels, out + A2DP_RTP_HEADER_BYTES,
+                         out_cap - A2DP_RTP_HEADER_BYTES, &latm_bytes)
+      < 0)
     return (-1);
 
+  write_rtp_hdr(rtp, true, out);
   rtp->seq++;
   rtp->timestamp += samples_in_pkt;
   return ((int)(A2DP_RTP_HEADER_BYTES + latm_bytes));
+}
+
+int a2dp_rtp_packetize_aac_latm_mtu(struct a2dp_rtp_state *rtp, const uint8_t *aac_au,
+                                    size_t au_len, uint32_t sample_rate, uint8_t channels,
+                                    uint32_t samples_in_pkt, uint16_t max_pkt_bytes,
+                                    a2dp_rtp_emit_fn emit, void *user) {
+  uint8_t latm_buf[4096];
+  uint8_t pkt_buf[4096];
+  size_t latm_bytes = 0;
+  size_t max_frag;
+  size_t offset = 0;
+  int pkts = 0;
+
+  if (rtp == NULL || emit == NULL || max_pkt_bytes <= A2DP_RTP_HEADER_BYTES)
+    return (-1);
+  if (build_aac_latm_mux(aac_au, au_len, sample_rate, channels, latm_buf, sizeof(latm_buf),
+                         &latm_bytes)
+      < 0)
+    return (-1);
+
+  max_frag = (size_t)max_pkt_bytes - A2DP_RTP_HEADER_BYTES;
+  if (max_frag > sizeof(pkt_buf) - A2DP_RTP_HEADER_BYTES)
+    max_frag = sizeof(pkt_buf) - A2DP_RTP_HEADER_BYTES;
+
+  while (offset < latm_bytes) {
+    size_t rem = latm_bytes - offset;
+    size_t chunk = (rem > max_frag) ? max_frag : rem;
+    bool is_last = (offset + chunk == latm_bytes);
+
+    write_rtp_hdr(rtp, is_last, pkt_buf);
+    memcpy(pkt_buf + A2DP_RTP_HEADER_BYTES, latm_buf + offset, chunk);
+    rtp->seq++;
+    if (emit(pkt_buf, A2DP_RTP_HEADER_BYTES + chunk, user) < 0)
+      return (-1);
+
+    offset += chunk;
+    pkts++;
+  }
+
+  rtp->timestamp += samples_in_pkt;
+  return (pkts);
 }

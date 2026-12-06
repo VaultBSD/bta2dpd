@@ -818,6 +818,326 @@ static void test_peer_incoming_commands(void) {
   bta2dpd_state_destroy(&st);
 }
 
+static uint16_t e2e_read_be16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+
+static uint32_t e2e_read_be32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static uint64_t measure_sbc_session_peak(int vol_pct) {
+  struct bta2dpd_state st;
+  struct avdtp_session sess;
+  struct a2dp_selected_config sel;
+  struct sim_peer_cfg pc;
+  struct session_driver_ctx drv;
+  pthread_t peer_th;
+  pthread_t drv_th;
+  int sig_pair[2];
+  int med_pair[2];
+  const AVCodec *sbc_dec = avcodec_find_decoder(AV_CODEC_ID_SBC);
+  AVCodecContext *dec_ctx = NULL;
+  AVPacket *dp = NULL;
+  AVFrame *df = NULL;
+  uint64_t sum_abs = 0;
+  size_t sample_cnt = 0;
+
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, med_pair) == 0);
+  assert(bta2dpd_state_init(&st) == 0);
+  st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+  st.idle_suspend_us = 35000L;
+  atomic_store(&st.play_vol_pct, vol_pct);
+
+  memset(&pc, 0, sizeof(pc));
+  pc.sig_fd = sig_pair[1];
+  assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+  avdtp_session_init(&sess);
+  assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+  pthread_mutex_lock(&st.lock);
+  st.open_clients = 1;
+  pthread_mutex_unlock(&st.lock);
+  {
+    int16_t tone[256 * 2];
+
+    for (size_t i = 0; i < 256U; i++) {
+      int16_t v = ((i % 32U) < 16U) ? 16000 : -16000;
+
+      tone[i * 2U] = v;
+      tone[i * 2U + 1U] = v;
+    }
+    pthread_mutex_lock(&st.audio_mtx);
+    for (size_t k = 0; k < 15U; k++) {
+      bta2dpd_ring_push(&st.tx_ring, tone, 256U);
+    }
+    pthread_mutex_unlock(&st.audio_mtx);
+  }
+
+  drv.st = &st;
+  drv.stop_via_running = true;
+  drv.sleep_before_idle_ms = 160;
+  drv.sleep_before_stop_ms = 100;
+  assert(pthread_create(&drv_th, NULL, session_driver_fn, &drv) == 0);
+
+  bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+  pthread_join(drv_th, NULL);
+
+  if (sbc_dec != NULL) {
+    dec_ctx = avcodec_alloc_context3(sbc_dec);
+    dp = av_packet_alloc();
+    df = av_frame_alloc();
+    assert(dec_ctx != NULL && dp != NULL && df != NULL);
+    dec_ctx->sample_rate = 48000;
+    av_channel_layout_default(&dec_ctx->ch_layout, 2);
+    assert(avcodec_open2(dec_ctx, sbc_dec, NULL) == 0);
+  }
+
+  for (;;) {
+    struct pollfd pfd = {med_pair[1], POLLIN, 0};
+    uint8_t pkt[2048];
+    ssize_t n;
+
+    if (poll(&pfd, 1, 0) <= 0) {
+      break;
+    }
+    n = recv(med_pair[1], pkt, sizeof(pkt), 0);
+    if (n <= (ssize_t)(A2DP_RTP_HEADER_BYTES + 1)) {
+      continue;
+    }
+    if (dec_ctx != NULL) {
+      uint8_t nframes = (uint8_t)(pkt[A2DP_RTP_HEADER_BYTES] & 0x0FU);
+      size_t pay_len = (size_t)n - A2DP_RTP_HEADER_BYTES - 1U;
+      size_t fsz = (nframes > 0U) ? (pay_len / nframes) : 0U;
+
+      for (uint8_t f = 0; f < nframes && fsz > 0U; f++) {
+        dp->data = pkt + A2DP_RTP_HEADER_BYTES + 1U + (size_t)f * fsz;
+        dp->size = (int)fsz;
+        if (avcodec_send_packet(dec_ctx, dp) == 0) {
+          while (avcodec_receive_frame(dec_ctx, df) == 0) {
+            if (df->format == AV_SAMPLE_FMT_S16P) {
+              const int16_t *ch0 = (const int16_t *)df->data[0];
+
+              for (int i = 0; i < df->nb_samples; i++) {
+                int32_t v = ch0[i];
+
+                sum_abs += (uint64_t)((v < 0) ? -v : v);
+                sample_cnt++;
+              }
+            } else if (df->format == AV_SAMPLE_FMT_S16) {
+              const int16_t *pcm = (const int16_t *)df->data[0];
+
+              for (int i = 0; i < df->nb_samples * 2; i++) {
+                int32_t v = pcm[i];
+
+                sum_abs += (uint64_t)((v < 0) ? -v : v);
+                sample_cnt++;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (dec_ctx != NULL) {
+    av_frame_free(&df);
+    av_packet_free(&dp);
+    avcodec_free_context(&dec_ctx);
+  }
+  stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+  close(med_pair[0]);
+  close(med_pair[1]);
+  bta2dpd_state_destroy(&st);
+
+  if (sample_cnt == 0U) {
+    return 0ULL;
+  }
+  return sum_abs / (uint64_t)sample_cnt;
+}
+
+static void test_e2e_volume_attenuation(void) {
+  uint64_t avg_100 = measure_sbc_session_peak(100);
+  uint64_t avg_30 = measure_sbc_session_peak(30);
+  uint64_t avg_0 = measure_sbc_session_peak(0);
+
+  if (avcodec_find_decoder(AV_CODEC_ID_SBC) != NULL) {
+    assert(avg_100 > 5000ULL);
+    assert(avg_30 > avg_100 / 8ULL && avg_30 < avg_100 / 2ULL);
+    assert(avg_0 == 0ULL);
+  }
+}
+
+static void test_e2e_aac_fragmentation(void) {
+  struct bta2dpd_state st;
+  struct avdtp_session sess;
+  struct a2dp_selected_config sel;
+  struct sim_peer_cfg pc;
+  struct session_driver_ctx drv;
+  pthread_t peer_th;
+  pthread_t drv_th;
+  int sig_pair[2];
+  int med_pair[2];
+  const uint16_t tight_omtu = 120U;
+  bool have_seq = false;
+  uint16_t exp_seq = 0;
+  bool in_frag = false;
+  uint32_t frag_ts = 0;
+  uint8_t mux_buf[4096];
+  size_t mux_len = 0;
+  size_t total_pkts = 0;
+  size_t multi_frag_aus = 0;
+  size_t frags_in_cur = 0;
+  const AVCodec *latm_dec = avcodec_find_decoder(AV_CODEC_ID_AAC_LATM);
+  AVCodecContext *dec_ctx = NULL;
+  AVPacket *dp = NULL;
+  AVFrame *df = NULL;
+  int decoded_aus = 0;
+
+  if (!a2dp_codec_aac_supported()) {
+    return;
+  }
+
+  /* Verify AAC fragmentation with tight OMTU over socketpair */
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, med_pair) == 0);
+  assert(bta2dpd_state_init(&st) == 0);
+  st.cfg.codec_pref = A2DP_CODEC_PREF_AAC;
+  st.idle_suspend_us = 35000L;
+
+  memset(&pc, 0, sizeof(pc));
+  pc.sig_fd = sig_pair[1];
+  pc.offer_aac = true;
+  assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+  avdtp_session_init(&sess);
+  assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+  assert(sel.codec_type == A2DP_CODEC_AAC);
+
+  pthread_mutex_lock(&st.lock);
+  st.open_clients = 1;
+  pthread_mutex_unlock(&st.lock);
+  push_pcm_frames(&st, 8192U);
+
+  drv.st = &st;
+  drv.stop_via_running = true;
+  drv.sleep_before_idle_ms = 220;
+  drv.sleep_before_stop_ms = 100;
+  assert(pthread_create(&drv_th, NULL, session_driver_fn, &drv) == 0);
+
+  bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], tight_omtu, &sess, &sel);
+  pthread_join(drv_th, NULL);
+
+  if (latm_dec != NULL) {
+    dec_ctx = avcodec_alloc_context3(latm_dec);
+    dp = av_packet_alloc();
+    df = av_frame_alloc();
+    assert(dec_ctx != NULL && dp != NULL && df != NULL);
+    assert(avcodec_open2(dec_ctx, latm_dec, NULL) == 0);
+  }
+
+  for (;;) {
+    struct pollfd pfd = {med_pair[1], POLLIN, 0};
+    uint8_t pkt[512];
+    ssize_t n;
+    uint16_t seq;
+    uint32_t ts;
+    bool marker;
+    size_t pl_len;
+
+    if (poll(&pfd, 1, 0) <= 0) {
+      break;
+    }
+    n = recv(med_pair[1], pkt, sizeof(pkt), 0);
+    assert(n > A2DP_RTP_HEADER_BYTES && (size_t)n <= tight_omtu);
+    assert(pkt[0] == 0x80U);
+    assert((pkt[1] & 0x7FU) == A2DP_RTP_PT_DEFAULT);
+
+    marker = (pkt[1] & 0x80U) != 0;
+    seq = e2e_read_be16(pkt + 2);
+    ts = e2e_read_be32(pkt + 4);
+    if (!have_seq) {
+      exp_seq = seq;
+      have_seq = true;
+    } else {
+      assert(seq == exp_seq);
+    }
+    exp_seq++;
+
+    if (!in_frag) {
+      frag_ts = ts;
+      mux_len = 0;
+      frags_in_cur = 0;
+      in_frag = true;
+    } else {
+      assert(ts == frag_ts);
+    }
+
+    pl_len = (size_t)n - A2DP_RTP_HEADER_BYTES;
+    assert(mux_len + pl_len <= sizeof(mux_buf));
+    memcpy(mux_buf + mux_len, pkt + A2DP_RTP_HEADER_BYTES, pl_len);
+    mux_len += pl_len;
+    frags_in_cur++;
+    total_pkts++;
+
+    if (marker) {
+      if (frags_in_cur >= 2U) {
+        multi_frag_aus++;
+      }
+      if (dec_ctx != NULL) {
+        uint8_t loas[4100];
+
+        loas[0] = 0x56;
+        loas[1] = (uint8_t)(0xE0U | ((mux_len >> 8) & 0x1FU));
+        loas[2] = (uint8_t)(mux_len & 0xFFU);
+        memcpy(loas + 3, mux_buf, mux_len);
+        dp->data = loas;
+        dp->size = (int)(mux_len + 3U);
+        assert(avcodec_send_packet(dec_ctx, dp) == 0);
+        assert(avcodec_receive_frame(dec_ctx, df) == 0);
+        assert(df->nb_samples == 1024);
+        decoded_aus++;
+      }
+      in_frag = false;
+    }
+  }
+
+  assert(!in_frag);
+  assert(total_pkts >= 2U && multi_frag_aus >= 1U);
+  if (dec_ctx != NULL) {
+    assert(decoded_aus >= 1);
+    av_frame_free(&df);
+    av_packet_free(&dp);
+    avcodec_free_context(&dec_ctx);
+  }
+  stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+  close(med_pair[0]);
+  close(med_pair[1]);
+  bta2dpd_state_destroy(&st);
+
+  /* Invalid media_omtu <= A2DP_RTP_HEADER_BYTES exits AAC session without sending */
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, med_pair) == 0);
+  assert(bta2dpd_state_init(&st) == 0);
+  st.cfg.codec_pref = A2DP_CODEC_PREF_AAC;
+  memset(&pc, 0, sizeof(pc));
+  pc.sig_fd = sig_pair[1];
+  pc.offer_aac = true;
+  assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+  avdtp_session_init(&sess);
+  assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+  pthread_mutex_lock(&st.lock);
+  st.open_clients = 1;
+  pthread_mutex_unlock(&st.lock);
+  push_pcm_frames(&st, 2048U);
+  bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], A2DP_RTP_HEADER_BYTES, &sess, &sel);
+  assert(drain_media(med_pair[1], NULL, 0, NULL) == 0U);
+  stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+  close(med_pair[0]);
+  close(med_pair[1]);
+  bta2dpd_state_destroy(&st);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
   run_e2e_variant(false);
@@ -826,6 +1146,8 @@ int main(void) {
   test_peer_incoming_commands();
   test_setup_error_paths();
   test_send_media_packet_resilience();
+  test_e2e_volume_attenuation();
+  test_e2e_aac_fragmentation();
   puts("test_session_e2e: PASS");
   return 0;
 }

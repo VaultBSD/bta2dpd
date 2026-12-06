@@ -29,6 +29,30 @@ uint32_t a2dp_aac_bitrate_for_quality(enum a2dp_quality quality) {
   }
 }
 
+uint32_t a2dp_aac_cap_bitrate(uint32_t bitrate, uint32_t sample_rate, uint16_t media_omtu) {
+  uint32_t cap_bps;
+
+  if (sample_rate == 0U || media_omtu == 0U) {
+    return (bitrate);
+  }
+  if (media_omtu <= 128U) {
+    cap_bps = 32000U;
+  } else {
+    /*
+     * Keep ~40% headroom below (media_omtu - RTP/LATM overhead) so VBR AAC
+     * bursts rarely exceed media_omtu and trigger fragmentation.
+     */
+    uint32_t payload_budget = (uint32_t)media_omtu - A2DP_RTP_HEADER_BYTES - 16U;
+
+    cap_bps = (uint32_t)(((uint64_t)payload_budget * 8ULL * (uint64_t)sample_rate * 60ULL)
+                         / (1024ULL * 100ULL));
+    if (cap_bps < 32000U) {
+      cap_bps = 32000U;
+    }
+  }
+  return ((bitrate > cap_bps) ? cap_bps : bitrate);
+}
+
 uint8_t a2dp_sbc_bitpool_for_quality(enum a2dp_quality quality) {
 
   switch (quality) {

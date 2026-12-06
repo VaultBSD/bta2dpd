@@ -101,6 +101,25 @@ int16_t bta2dpd_scale_sample(int32_t sample, int pct) {
   return (int16_t)scaled;
 }
 
+void bta2dpd_apply_volume(int16_t *pcm, size_t samples, int vol_pct) {
+  int pct;
+
+  if (pcm == NULL || samples == 0U) {
+    return;
+  }
+  pct = bta2dpd_clamp_vol_pct(vol_pct);
+  if (pct == 100) {
+    return;
+  }
+  if (pct == 0) {
+    memset(pcm, 0, samples * sizeof(*pcm));
+    return;
+  }
+  for (size_t i = 0; i < samples; i++) {
+    pcm[i] = (int16_t)(((int32_t)pcm[i] * pct) / 100);
+  }
+}
+
 int bta2dpd_resample_scale_stereo(const int16_t *in, size_t in_frames, int channels,
                                   uint32_t src_rate, uint32_t dst_rate, int play_vol_pct,
                                   int16_t *out, size_t out_cap_frames, size_t *out_frames_written) {

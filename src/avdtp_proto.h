@@ -253,6 +253,8 @@ int a2dp_select_config(const struct avdtp_sep_caps *caps_list, size_t n_caps,
                        uint32_t preferred_rate, bool aac_available,
                        struct a2dp_selected_config *out);
 
+typedef int (*a2dp_rtp_emit_fn)(const uint8_t *pkt, size_t pkt_len, void *user);
+
 void a2dp_rtp_init(struct a2dp_rtp_state *rtp, uint32_t ssrc, uint8_t pt);
 int a2dp_rtp_packetize_sbc(struct a2dp_rtp_state *rtp, const uint8_t *sbc_frames,
                            size_t frames_bytes, uint8_t num_frames, uint32_t samples_in_pkt,
@@ -260,5 +262,9 @@ int a2dp_rtp_packetize_sbc(struct a2dp_rtp_state *rtp, const uint8_t *sbc_frames
 int a2dp_rtp_packetize_aac_latm(struct a2dp_rtp_state *rtp, const uint8_t *aac_au, size_t au_len,
                                 uint32_t sample_rate, uint8_t channels, uint32_t samples_in_pkt,
                                 uint8_t *out, size_t out_cap);
+int a2dp_rtp_packetize_aac_latm_mtu(struct a2dp_rtp_state *rtp, const uint8_t *aac_au,
+                                    size_t au_len, uint32_t sample_rate, uint8_t channels,
+                                    uint32_t samples_in_pkt, uint16_t max_pkt_bytes,
+                                    a2dp_rtp_emit_fn emit, void *user);
 
 #endif /* !_AVDTP_PROTO_H_ */

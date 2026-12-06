@@ -75,6 +75,51 @@ static void test_volume_and_resampler(void) {
   assert(bta2dpd_scale_sample(50000, 100) == INT16_MAX);
   assert(bta2dpd_scale_sample(-50000, 100) == INT16_MIN);
 
+  {
+    static const int16_t src[6] = {1000, -1000, 12345, -12345, INT16_MAX, INT16_MIN};
+    int16_t buf[6];
+
+    bta2dpd_apply_volume(NULL, 6, 50);
+    memcpy(buf, src, sizeof(buf));
+    bta2dpd_apply_volume(buf, 0, 50);
+    assert(memcmp(buf, src, sizeof(buf)) == 0);
+
+    /* 100 and >100 are no-ops */
+    memcpy(buf, src, sizeof(buf));
+    bta2dpd_apply_volume(buf, 6, 100);
+    assert(memcmp(buf, src, sizeof(buf)) == 0);
+
+    memcpy(buf, src, sizeof(buf));
+    bta2dpd_apply_volume(buf, 6, 150);
+    assert(memcmp(buf, src, sizeof(buf)) == 0);
+
+    /* 0 and <0 zero the buffer */
+    memcpy(buf, src, sizeof(buf));
+    bta2dpd_apply_volume(buf, 6, 0);
+    for (size_t i = 0; i < 6U; i++) {
+      assert(buf[i] == 0);
+    }
+
+    memcpy(buf, src, sizeof(buf));
+    bta2dpd_apply_volume(buf, 6, -25);
+    for (size_t i = 0; i < 6U; i++) {
+      assert(buf[i] == 0);
+    }
+
+    /* 30 and 50 scale accurately via int32 arithmetic */
+    memcpy(buf, src, sizeof(buf));
+    bta2dpd_apply_volume(buf, 6, 30);
+    for (size_t i = 0; i < 6U; i++) {
+      assert(buf[i] == (int16_t)(((int32_t)src[i] * 30) / 100));
+    }
+
+    memcpy(buf, src, sizeof(buf));
+    bta2dpd_apply_volume(buf, 6, 50);
+    for (size_t i = 0; i < 6U; i++) {
+      assert(buf[i] == (int16_t)(((int32_t)src[i] * 50) / 100));
+    }
+  }
+
   assert(bta2dpd_resample_scale_stereo(NULL, 4, 2, 48000, 48000, 100, out, 16, &written) == -1);
   assert(bta2dpd_resample_scale_stereo(in_stereo, 4, 3, 48000, 48000, 100, out, 16, &written)
          == -1);

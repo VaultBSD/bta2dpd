@@ -202,6 +202,15 @@ static void test_aac_encode_latm_and_flush(uint32_t sample_rate, enum a2dp_quali
   assert(a2dp_aac_bitrate_for_quality(A2DP_QUALITY_HIGH) == 256000U);
   assert(a2dp_aac_bitrate_for_quality(A2DP_QUALITY_MEDIUM) == 192000U);
   assert(a2dp_aac_bitrate_for_quality(A2DP_QUALITY_LOW) == 128000U);
+  assert(a2dp_aac_cap_bitrate(256000U, 0U, 1021U) == 256000U);
+  assert(a2dp_aac_cap_bitrate(256000U, 48000U, 0U) == 256000U);
+  assert(a2dp_aac_cap_bitrate(256000U, 48000U, 100U) == 32000U);
+  assert(a2dp_aac_cap_bitrate(24000U, 48000U, 100U) == 24000U);
+  assert(a2dp_aac_cap_bitrate(256000U, 44100U, 130U) == 32000U);
+  assert(a2dp_aac_cap_bitrate(256000U, 48000U, 1021U) < 256000U);
+  assert(a2dp_aac_cap_bitrate(256000U, 48000U, 1021U) >= 192000U);
+  assert(a2dp_aac_cap_bitrate(128000U, 48000U, 1021U) == 128000U);
+  assert(a2dp_aac_cap_bitrate(256000U, 48000U, 672U) < 200000U);
 
   if (!a2dp_codec_aac_supported()) {
     puts("AAC encoder absent in libavcodec, skipping AAC test");

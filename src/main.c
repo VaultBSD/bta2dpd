@@ -131,15 +131,7 @@ int main(int argc, char **argv) {
     g_state.media_fd = media_fd;
 
     if (sel_cfg.codec_type == A2DP_CODEC_AAC) {
-      if (media_omtu > 128U) {
-        uint32_t max_bps = (uint32_t)(media_omtu - 80U) * 8U * sel_cfg.sample_rate / 1024U;
-        if (sel_cfg.bitrate > max_bps)
-          sel_cfg.bitrate = max_bps;
-      } else {
-        uint32_t min_bps = 32000U;
-        if (sel_cfg.bitrate > min_bps)
-          sel_cfg.bitrate = min_bps;
-      }
+      sel_cfg.bitrate = a2dp_aac_cap_bitrate(sel_cfg.bitrate, sel_cfg.sample_rate, media_omtu);
     }
 
     atomic_store(&g_state.active_rate, sel_cfg.sample_rate);

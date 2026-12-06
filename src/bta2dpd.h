@@ -27,8 +27,10 @@ struct bta2dpd_state {
   int media_fd;
   struct cuse_dev *cdev;
   struct cuse_dev *mixer_cdev;
-  char dsp_dev_name[64];
-  char mixer_dev_name[64];
+  char dsp_dev_name[80];
+  char mixer_dev_name[80];
+  char dsp_symlink_path[128];
+  char mixer_symlink_path[128];
 
   pthread_mutex_t lock;
   pthread_cond_t stream_cv;

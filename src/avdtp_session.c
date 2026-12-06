@@ -406,9 +406,16 @@ int bta2dpd_send_media_packet(int media_fd, const uint8_t *pkt, size_t pkt_len) 
   return 0;
 }
 
+static int emit_media_packet(const uint8_t *pkt, size_t pkt_len, void *user) {
+  int media_fd = *(const int *)user;
+
+  return bta2dpd_send_media_packet(media_fd, pkt, pkt_len);
+}
+
 void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd,
                               uint16_t media_omtu, struct avdtp_session *sess,
                               const struct a2dp_selected_config *cfg) {
+  struct a2dp_selected_config run_cfg;
   struct a2dp_codec_ctx codec;
   struct a2dp_rtp_state rtp;
   struct timespec next_tx;
@@ -429,14 +436,19 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
     return;
   }
 
-  if (a2dp_codec_init(&codec, cfg) < 0) {
+  run_cfg = *cfg;
+  if (run_cfg.codec_type == A2DP_CODEC_AAC) {
+    run_cfg.bitrate = a2dp_aac_cap_bitrate(run_cfg.bitrate, run_cfg.sample_rate, media_omtu);
+  }
+
+  if (a2dp_codec_init(&codec, &run_cfg) < 0) {
     bta2dpd_log(0, "a2dp_codec_init failed\n");
     return;
   }
 
   a2dp_rtp_init(&rtp, (uint32_t)getpid() ^ 0xA2D90001U, A2DP_RTP_PT_DEFAULT);
 
-  if (cfg->codec_type == A2DP_CODEC_SBC) {
+  if (run_cfg.codec_type == A2DP_CODEC_SBC) {
     size_t max_payload = (media_omtu > A2DP_RTP_HEADER_BYTES + 1U)
                              ? (size_t)(media_omtu - A2DP_RTP_HEADER_BYTES - 1U)
                              : codec.sbc_frame_bytes;
@@ -457,7 +469,7 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
   }
 
   pkt_samples = frames_per_pkt * codec.frame_samples;
-  interval_ns = (long)((uint64_t)pkt_samples * 1000000000ULL / (uint64_t)cfg->sample_rate);
+  interval_ns = (long)((uint64_t)pkt_samples * 1000000000ULL / (uint64_t)run_cfg.sample_rate);
   clock_gettime(CLOCK_MONOTONIC, &next_tx);
   memset(&idle_since, 0, sizeof(idle_since));
 
@@ -589,9 +601,10 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
       if (popped > 0U || ring_free_after >= 512U) {
         bta2dpd_audio_poll_wakeup();
       }
+      bta2dpd_apply_volume(pcm_buf, pkt_samples * 2U, atomic_load(&st->play_vol_pct));
     }
 
-    if (cfg->codec_type == A2DP_CODEC_SBC) {
+    if (run_cfg.codec_type == A2DP_CODEC_SBC) {
       size_t total_enc = 0;
 
       for (size_t f = 0; f < frames_per_pkt; f++) {
@@ -617,13 +630,12 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
 
       if (a2dp_codec_encode(&codec, pcm_buf, codec.frame_samples, enc_buf, sizeof(enc_buf), &au_len)
               == 0
-          && au_len > 0U) {
-        int rtp_len =
-            a2dp_rtp_packetize_aac_latm(&rtp, enc_buf, au_len, cfg->sample_rate, cfg->channels,
-                                        (uint32_t)pkt_samples, rtp_buf, sizeof(rtp_buf));
-        if (rtp_len > 0 && bta2dpd_send_media_packet(media_fd, rtp_buf, (size_t)rtp_len) < 0) {
-          break;
-        }
+          && au_len > 0U
+          && a2dp_rtp_packetize_aac_latm_mtu(&rtp, enc_buf, au_len, run_cfg.sample_rate,
+                                             run_cfg.channels, (uint32_t)pkt_samples, media_omtu,
+                                             emit_media_packet, &media_fd)
+                 < 0) {
+        break;
       }
     }
 

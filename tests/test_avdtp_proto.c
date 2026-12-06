@@ -319,12 +319,131 @@ static void test_rtp_packetizers(void) {
   assert(rlen > A2DP_RTP_HEADER_BYTES + (int)sizeof(aac_large));
   assert(pkt[1] == (0x80U | A2DP_RTP_PT_DEFAULT));
   assert(read_be16(pkt + 2) == 2 && rtp.seq == 3 && rtp.timestamp == 1280);
+  assert(a2dp_rtp_packetize_aac_latm(&rtp, aac_large, 50, 48000, 2, 1024, pkt,
+                                     A2DP_RTP_HEADER_BYTES + 52U)
+         == -1);
+}
+
+struct latm_frag_capture {
+  uint8_t pkts[32][4096];
+  size_t pkt_lens[32];
+  size_t count;
+  int fail_on_idx;
+};
+
+static int capture_latm_frag(const uint8_t *pkt, size_t pkt_len, void *user) {
+  struct latm_frag_capture *cap = (struct latm_frag_capture *)user;
+
+  if (cap->fail_on_idx >= 0 && (int)cap->count == cap->fail_on_idx) {
+    return -1;
+  }
+  assert(cap->count < 32U && pkt_len <= sizeof(cap->pkts[0]));
+  memcpy(cap->pkts[cap->count], pkt, pkt_len);
+  cap->pkt_lens[cap->count] = pkt_len;
+  cap->count++;
+  return 0;
+}
+
+static void verify_latm_mtu_case(const uint8_t *au, size_t au_len, uint32_t sample_rate,
+                                 uint8_t channels, uint16_t omtu, int exp_min_pkts) {
+  struct a2dp_rtp_state ref_rtp;
+  struct a2dp_rtp_state frag_rtp;
+  struct latm_frag_capture cap;
+  uint8_t ref_pkt[4096];
+  uint8_t reassembled[4096];
+  size_t reassembled_len = 0;
+  int ref_len;
+  int pkts;
+  uint16_t start_seq = 100U;
+  uint32_t start_ts = 9000U;
+
+  a2dp_rtp_init(&ref_rtp, 0x11223344U, A2DP_RTP_PT_DEFAULT);
+  ref_rtp.seq = start_seq;
+  ref_rtp.timestamp = start_ts;
+  ref_len = a2dp_rtp_packetize_aac_latm(&ref_rtp, au, au_len, sample_rate, channels, 1024U, ref_pkt,
+                                        sizeof(ref_pkt));
+  assert(ref_len > A2DP_RTP_HEADER_BYTES);
+
+  a2dp_rtp_init(&frag_rtp, 0x11223344U, A2DP_RTP_PT_DEFAULT);
+  frag_rtp.seq = start_seq;
+  frag_rtp.timestamp = start_ts;
+  memset(&cap, 0, sizeof(cap));
+  cap.fail_on_idx = -1;
+
+  pkts = a2dp_rtp_packetize_aac_latm_mtu(&frag_rtp, au, au_len, sample_rate, channels, 1024U, omtu,
+                                         capture_latm_frag, &cap);
+  assert(pkts >= exp_min_pkts && (size_t)pkts == cap.count);
+  assert(frag_rtp.seq == (uint16_t)(start_seq + (uint16_t)pkts));
+  assert(frag_rtp.timestamp == start_ts + 1024U);
+
+  for (size_t i = 0; i < cap.count; i++) {
+    bool is_last = (i + 1U == cap.count);
+    uint8_t exp_pt = (uint8_t)((is_last ? 0x80U : 0x00U) | A2DP_RTP_PT_DEFAULT);
+    size_t pl_len = cap.pkt_lens[i] - A2DP_RTP_HEADER_BYTES;
+
+    assert(cap.pkt_lens[i] > A2DP_RTP_HEADER_BYTES && cap.pkt_lens[i] <= omtu);
+    assert(cap.pkts[i][0] == 0x80U);
+    assert(cap.pkts[i][1] == exp_pt);
+    assert(read_be16(cap.pkts[i] + 2) == (uint16_t)(start_seq + (uint16_t)i));
+    assert(read_be32(cap.pkts[i] + 4) == start_ts);
+    assert(read_be32(cap.pkts[i] + 8) == 0x11223344U);
+    assert(reassembled_len + pl_len <= sizeof(reassembled));
+    memcpy(reassembled + reassembled_len, cap.pkts[i] + A2DP_RTP_HEADER_BYTES, pl_len);
+    reassembled_len += pl_len;
+  }
+
+  assert(reassembled_len == (size_t)ref_len - A2DP_RTP_HEADER_BYTES);
+  assert(memcmp(reassembled, ref_pkt + A2DP_RTP_HEADER_BYTES, reassembled_len) == 0);
+}
+
+static void test_aac_latm_fragmentation(void) {
+  struct a2dp_rtp_state rtp;
+  struct latm_frag_capture cap;
+  uint8_t au[1500];
+  uint8_t oversized_au[4096];
+
+  for (size_t i = 0; i < sizeof(au); i++) {
+    au[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
+  }
+  memset(oversized_au, 0x5A, sizeof(oversized_au));
+  memset(&cap, 0, sizeof(cap));
+  cap.fail_on_idx = -1;
+
+  a2dp_rtp_init(&rtp, 0x55667788U, A2DP_RTP_PT_DEFAULT);
+  assert(
+      a2dp_rtp_packetize_aac_latm_mtu(NULL, au, 100, 48000, 2, 1024, 1021, capture_latm_frag, &cap)
+      == -1);
+  assert(a2dp_rtp_packetize_aac_latm_mtu(&rtp, au, 100, 48000, 2, 1024, 1021, NULL, &cap) == -1);
+  assert(a2dp_rtp_packetize_aac_latm_mtu(&rtp, au, 100, 48000, 2, 1024, 0, capture_latm_frag, &cap)
+         == -1);
+  assert(a2dp_rtp_packetize_aac_latm_mtu(&rtp, au, 100, 48000, 2, 1024, A2DP_RTP_HEADER_BYTES,
+                                         capture_latm_frag, &cap)
+         == -1);
+  assert(a2dp_rtp_packetize_aac_latm_mtu(&rtp, oversized_au, sizeof(oversized_au), 48000, 2, 1024,
+                                         1021, capture_latm_frag, &cap)
+         == -1);
+
+  /* Emit failure mid-fragment returns -1 cleanly */
+  cap.fail_on_idx = 1;
+  assert(
+      a2dp_rtp_packetize_aac_latm_mtu(&rtp, au, 1200, 48000, 2, 1024, 600, capture_latm_frag, &cap)
+      == -1);
+
+  /* Single packet under MTU and large OMTU (> internal pkt_buf) */
+  verify_latm_mtu_case(au, 300, 48000, 2, 1021, 1);
+  verify_latm_mtu_case(au, 300, 44100, 1, 8192, 1);
+
+  /* Multi-fragment across omtu=1021 (mirrors B3 1089..1182 byte burst) and tight MTU */
+  verify_latm_mtu_case(au, 1180, 48000, 2, 1021, 2);
+  verify_latm_mtu_case(au, 1500, 48000, 2, 500, 4);
+  verify_latm_mtu_case(au, 500, 44100, 2, 128, 5);
 }
 
 void run_avdtp_proto_tests(void) {
   test_builders_state_and_reassembly();
   test_discover_caps_and_selection();
   test_rtp_packetizers();
+  test_aac_latm_fragmentation();
 }
 
 #ifdef BTA2DPD_TEST_STANDALONE
