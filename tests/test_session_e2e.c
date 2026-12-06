@@ -31,6 +31,14 @@ static void stop_peer(pthread_t peer_th, int local_fd, int peer_fd) {
   close(peer_fd);
 }
 
+static void make_media_dgram_pair(int med_pair[2]) {
+  int sockbuf = 65536;
+
+  assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, med_pair) == 0);
+  (void)setsockopt(med_pair[0], SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof(sockbuf));
+  (void)setsockopt(med_pair[1], SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof(sockbuf));
+}
+
 struct sim_peer_cfg {
   int sig_fd;
   bool offer_aac;
@@ -842,7 +850,7 @@ static uint64_t measure_sbc_session_peak(int vol_pct) {
   size_t sample_cnt = 0;
 
   assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
-  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, med_pair) == 0);
+  make_media_dgram_pair(med_pair);
   assert(bta2dpd_state_init(&st) == 0);
   st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
   st.idle_suspend_us = 35000L;
@@ -998,9 +1006,9 @@ static void test_e2e_aac_fragmentation(void) {
     return;
   }
 
-  /* Verify AAC fragmentation with tight OMTU over socketpair */
+  /* Verify AAC fragmentation with tight OMTU over datagram socketpair */
   assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
-  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, med_pair) == 0);
+  make_media_dgram_pair(med_pair);
   assert(bta2dpd_state_init(&st) == 0);
   st.cfg.codec_pref = A2DP_CODEC_PREF_AAC;
   st.idle_suspend_us = 35000L;
