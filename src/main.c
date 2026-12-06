@@ -90,12 +90,11 @@ int main(int argc, char **argv) {
     struct a2dp_selected_config sel_cfg;
     uint16_t sig_omtu = 0;
     uint16_t media_omtu = 0;
-    int hold_fd;
+    int hold_fd = -1;
     int sig_fd;
     int media_fd;
 
-    hold_fd = bta2dpd_ensure_acl_encrypted(&g_state);
-    if (hold_fd < 0) {
+    if (bta2dpd_ensure_acl_encrypted(&g_state, &hold_fd) < 0) {
       bta2dpd_log(1, "ACL encryption setup failed, retrying...\n");
       sleep_interruptible(&g_state, 2);
       continue;
@@ -103,7 +102,8 @@ int main(int argc, char **argv) {
 
     sig_fd = bta2dpd_connect_l2cap(&g_state, &g_state.local_bdaddr, &g_state.cfg.remote_bdaddr,
                                    AVDTP_PSM, 672, &sig_omtu);
-    close(hold_fd);
+    if (hold_fd >= 0)
+      close(hold_fd);
     if (sig_fd < 0) {
       bta2dpd_log(1, "L2CAP AVDTP connect failed: %s\n", strerror(errno));
       sleep_interruptible(&g_state, 2);

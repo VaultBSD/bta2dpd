@@ -28,7 +28,7 @@ int bta2dpd_state_init(struct bta2dpd_state *st) {
   st->media_fd = -1;
   atomic_init(&st->running, 1);
   atomic_init(&st->active_rate, st->cfg.sample_rate);
-  st->idle_suspend_us = 1000000L;
+  st->idle_suspend_us = 250000L;
   st->transact_timeout_ms = 5000;
   atomic_init(&st->play_vol_pct, 100);
   atomic_init(&st->mixer_mod_cnt, 0);
@@ -286,7 +286,8 @@ int bta2dpd_setup_avdtp_stream(struct bta2dpd_state *st, int sig_fd, struct avdt
 }
 
 static size_t pop_pcm_with_fade(struct bta2dpd_state *st, int16_t *pcm, size_t need_frames,
-                                bool *tx_primed, int16_t *last_l, int16_t *last_r) {
+                                bool *tx_primed, int16_t *last_l, int16_t *last_r,
+                                size_t *ring_free_out) {
   size_t got;
 
   memset(pcm, 0, need_frames * 2U * sizeof(int16_t));
@@ -325,6 +326,9 @@ static size_t pop_pcm_with_fade(struct bta2dpd_state *st, int16_t *pcm, size_t n
       *last_l = 0;
       *last_r = 0;
     }
+  }
+  if (ring_free_out != NULL) {
+    *ring_free_out = (size_t)bta2dpd_ring_free(&st->tx_ring);
   }
   pthread_mutex_unlock(&st->audio_mtx);
 
@@ -446,7 +450,7 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
         last_r = 0;
       }
     } else if (sess->state == AVDTP_STATE_STREAMING) {
-      long suspend_us = (st->idle_suspend_us > 0L) ? st->idle_suspend_us : 1000000L;
+      long suspend_us = (st->idle_suspend_us > 0L) ? st->idle_suspend_us : 250000L;
 
       clock_gettime(CLOCK_MONOTONIC, &now);
       if (!idle_pending) {
@@ -530,7 +534,15 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
       continue;
     }
 
-    (void)pop_pcm_with_fade(st, pcm_buf, pkt_samples, &tx_primed, &last_l, &last_r);
+    {
+      size_t ring_free_after = 0U;
+      size_t popped = pop_pcm_with_fade(st, pcm_buf, pkt_samples, &tx_primed, &last_l, &last_r,
+                                        &ring_free_after);
+
+      if (popped > 0U || ring_free_after >= 512U) {
+        bta2dpd_audio_poll_wakeup();
+      }
+    }
 
     if (cfg->codec_type == A2DP_CODEC_SBC) {
       size_t total_enc = 0;

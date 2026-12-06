@@ -430,6 +430,19 @@ static void test_setup_error_paths(void) {
   assert(bta2dpd_setup_avdtp_stream(NULL, -1, NULL, NULL) == -1);
   bta2dpd_run_a2dp_session(NULL, -1, -1, 0, NULL, NULL);
 
+  {
+    struct bta2dpd_state st_def;
+
+    assert(bta2dpd_state_init(&st_def) == 0);
+    assert(st_def.idle_suspend_us == 250000L);
+#ifndef __FreeBSD__
+    assert(bta2dpd_audio_init(&st_def) == -1);
+#endif
+    bta2dpd_audio_poll_wakeup();
+    bta2dpd_audio_shutdown(&st_def);
+    bta2dpd_state_destroy(&st_def);
+  }
+
   /* DISCOVER reject */
   assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
   assert(bta2dpd_state_init(&st) == 0);

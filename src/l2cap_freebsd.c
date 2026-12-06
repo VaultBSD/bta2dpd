@@ -154,21 +154,49 @@ static int wait_hci_event(struct bta2dpd_state *st, int hfd, uint8_t want_evt, u
   return -1;
 }
 
-int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st) {
-  struct bt_devfilter flt;
+static int find_open_acl_con(int hfd, const bdaddr_t *remote, ng_hci_node_con_ep *out) {
   struct ng_btsocket_hci_raw_con_list cl;
   ng_hci_node_con_ep cons[16];
+
+  memset(&cl, 0, sizeof(cl));
+  cl.num_connections = 16;
+  cl.connections = cons;
+  if (ioctl(hfd, SIOC_HCI_RAW_NODE_GET_CON_LIST, &cl) < 0)
+    return 0;
+
+  for (uint32_t j = 0; j < cl.num_connections; j++) {
+    if (cons[j].link_type == NG_HCI_LINK_ACL && cons[j].state == NG_HCI_CON_OPEN
+        && memcmp(&cons[j].bdaddr, remote, sizeof(cons[j].bdaddr)) == 0) {
+      *out = cons[j];
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st, int *hold_fd_out) {
+  struct bt_devfilter flt;
   struct sockaddr_l2cap l2sa;
   ng_hci_node_con_ep found;
   int hfd;
-  int hold_fd;
+  int hold_fd = -1;
   int have_con = 0;
+
+  if (hold_fd_out != NULL)
+    *hold_fd_out = -1;
 
   hfd = bt_devopen(st->cfg.hci_node);
   if (hfd < 0)
     return -1;
 
   ensure_ssp_enabled(hfd);
+
+  memset(&found, 0, sizeof(found));
+  have_con = find_open_acl_con(hfd, &st->cfg.remote_bdaddr, &found);
+  if (have_con && found.encryption_mode != NG_HCI_ENCRYPTION_MODE_NONE) {
+    bt_devclose(hfd);
+    return 0;
+  }
 
   hold_fd = socket(PF_BLUETOOTH, SOCK_SEQPACKET | SOCK_NONBLOCK, BLUETOOTH_PROTO_L2CAP);
   if (hold_fd < 0) {
@@ -197,24 +225,13 @@ int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st) {
     return -1;
   }
 
-  memset(&found, 0, sizeof(found));
-  for (int i = 0; i < 60 && atomic_load(&st->running) != 0; i++) {
-    memset(&cl, 0, sizeof(cl));
-    cl.num_connections = 16;
-    cl.connections = cons;
-    if (ioctl(hfd, SIOC_HCI_RAW_NODE_GET_CON_LIST, &cl) == 0) {
-      for (uint32_t j = 0; j < cl.num_connections; j++) {
-        if (cons[j].link_type == NG_HCI_LINK_ACL && cons[j].state == NG_HCI_CON_OPEN
-            && memcmp(&cons[j].bdaddr, &st->cfg.remote_bdaddr, sizeof(cons[j].bdaddr)) == 0) {
-          found = cons[j];
-          have_con = 1;
-          break;
-        }
-      }
+  if (!have_con) {
+    for (int i = 0; i < 60 && atomic_load(&st->running) != 0; i++) {
+      have_con = find_open_acl_con(hfd, &st->cfg.remote_bdaddr, &found);
+      if (have_con)
+        break;
+      usleep(100000);
     }
-    if (have_con)
-      break;
-    usleep(100000);
   }
 
   if (!have_con) {
@@ -276,7 +293,11 @@ int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st) {
   }
 
   bt_devclose(hfd);
-  return hold_fd;
+  if (hold_fd_out != NULL)
+    *hold_fd_out = hold_fd;
+  else
+    close(hold_fd);
+  return 0;
 }
 
 int bta2dpd_connect_l2cap(struct bta2dpd_state *st, const bdaddr_t *local, const bdaddr_t *remote,
@@ -379,14 +400,27 @@ int bta2dpd_connect_l2cap(struct bta2dpd_state *st, const bdaddr_t *local, const
     return -1;
   }
 
-  if (omtu_out != NULL) {
-    mtu = 0;
-    optlen = sizeof(mtu);
-    if (getsockopt(fd, SOL_L2CAP, SO_L2CAP_OMTU, &mtu, &optlen) == 0 && mtu > 0)
-      *omtu_out = mtu;
-    else
-      *omtu_out = NG_L2CAP_MTU_DEFAULT;
+  mtu = 0;
+  optlen = sizeof(mtu);
+  if (getsockopt(fd, SOL_L2CAP, SO_L2CAP_OMTU, &mtu, &optlen) != 0 || mtu == 0U)
+    mtu = NG_L2CAP_MTU_DEFAULT;
+
+  {
+    int sndbuf = (mtu > 4096U) ? (int)mtu * 4 : 16384;
+    int actual_sndbuf = 0;
+
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    optlen = sizeof(actual_sndbuf);
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &actual_sndbuf, &optlen) == 0 && actual_sndbuf > 0) {
+      if ((uint32_t)actual_sndbuf < (uint32_t)mtu)
+        mtu = (uint16_t)actual_sndbuf;
+    }
   }
+  if (mtu < 48U)
+    mtu = 48U;
+
+  if (omtu_out != NULL)
+    *omtu_out = mtu;
   return fd;
 }
 

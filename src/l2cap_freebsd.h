@@ -10,7 +10,7 @@
 
 #include "bta2dpd.h"
 
-int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st);
+int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st, int *hold_fd_out);
 int bta2dpd_connect_l2cap(struct bta2dpd_state *st, const bdaddr_t *local, const bdaddr_t *remote,
                           uint16_t psm, uint16_t imtu_req, uint16_t *omtu_out);
 

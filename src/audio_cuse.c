@@ -19,10 +19,8 @@
 #ifdef __FreeBSD__
 #include <ctype.h>
 #include <cuse.h>
-#include <err.h>
 #include <sys/param.h>
 #include <sys/soundcard.h>
-#include <sys/stat.h>
 #endif
 
 #include "bta2dpd.h"
@@ -274,6 +272,7 @@ static int cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned lo
     pthread_mutex_lock(&st->audio_mtx);
     st->tx_ring.head = st->tx_ring.tail = st->tx_ring.count = 0;
     pthread_mutex_unlock(&st->audio_mtx);
+    bta2dpd_audio_poll_wakeup();
     break;
 
   case SNDCTL_DSP_SYNC:
@@ -344,7 +343,7 @@ static int cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned lo
     break;
 
   case SNDCTL_DSP_GETFMTS:
-    data.val = AFMT_S16_LE | AFMT_STEREO;
+    data.val = AFMT_S16_LE;
     break;
 
   case SNDCTL_DSP_SETFMT:
@@ -487,14 +486,36 @@ static int cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned lo
 static int cuse_poll_cb(struct cuse_dev *cdev, int fflags __unused, int events) {
   struct bta2dpd_client *cl = cuse_dev_get_per_file_handle(cdev);
   struct bta2dpd_state *st;
+  size_t min_free = 512U;
   int revents = CUSE_POLL_NONE;
 
   if (cl == NULL)
     return (CUSE_POLL_ERROR);
+  if (cl->is_mixer)
+    return (CUSE_POLL_NONE);
 
   st = cl->st;
+  pthread_mutex_lock(&cl->mtx);
+  if (cl->frag_size > 0 && cl->channels > 0 && cl->rate > 0) {
+    uint32_t dst_rate = atomic_load(&st->active_rate);
+    size_t frame_bytes = (size_t)cl->channels * sizeof(int16_t);
+    size_t in_frames = (size_t)cl->frag_size / frame_bytes;
+    size_t out_frames;
+
+    if (dst_rate == 0U)
+      dst_rate = st->cfg.sample_rate;
+    if (dst_rate == 0U)
+      dst_rate = 48000U;
+    out_frames = (in_frames * (size_t)dst_rate) / (size_t)cl->rate;
+    if (out_frames > 2048U)
+      out_frames = 2048U;
+    if (out_frames > min_free)
+      min_free = out_frames;
+  }
+  pthread_mutex_unlock(&cl->mtx);
+
   pthread_mutex_lock(&st->audio_mtx);
-  if ((events & CUSE_POLL_WRITE) != 0 && bta2dpd_ring_free(&st->tx_ring) >= 512)
+  if ((events & CUSE_POLL_WRITE) != 0 && bta2dpd_ring_free(&st->tx_ring) >= min_free)
     revents |= CUSE_POLL_WRITE;
   pthread_mutex_unlock(&st->audio_mtx);
 
@@ -589,36 +610,6 @@ static bool parse_dsp_unit(const char *name, int *unit_out) {
   return (true);
 }
 
-static bool dev_node_absent(const char *path) {
-  struct stat sb;
-
-  if (lstat(path, &sb) == 0)
-    return (false);
-  if (errno != ENOENT)
-    return (false);
-  return (access(path, F_OK) != 0);
-}
-
-static int create_dev_symlink(const char *link_path, const char *target_path) {
-  struct stat sb;
-
-  if (lstat(link_path, &sb) == 0) {
-    if (!S_ISLNK(sb.st_mode)) {
-      fprintf(stderr, "%s exists and is not a symlink\n", link_path);
-      return (-1);
-    }
-    if (unlink(link_path) < 0) {
-      warn("unlink(%s)", link_path);
-      return (-1);
-    }
-  }
-  if (symlink(target_path, link_path) < 0) {
-    warn("symlink(%s -> %s)", link_path, target_path);
-    return (-1);
-  }
-  return (0);
-}
-
 static void *cuse_worker_fn(void *arg) {
   struct bta2dpd_state *st = arg;
 
@@ -630,18 +621,6 @@ static void *cuse_worker_fn(void *arg) {
 }
 
 static void destroy_cuse_devs(struct bta2dpd_state *st) {
-  struct stat sb;
-
-  if (st->dsp_symlink_path[0] != '\0') {
-    if (lstat(st->dsp_symlink_path, &sb) == 0 && S_ISLNK(sb.st_mode))
-      (void)unlink(st->dsp_symlink_path);
-    st->dsp_symlink_path[0] = '\0';
-  }
-  if (st->mixer_symlink_path[0] != '\0') {
-    if (lstat(st->mixer_symlink_path, &sb) == 0 && S_ISLNK(sb.st_mode))
-      (void)unlink(st->mixer_symlink_path);
-    st->mixer_symlink_path[0] = '\0';
-  }
   if (st->mixer_cdev != NULL) {
     cuse_dev_destroy(st->mixer_cdev);
     st->mixer_cdev = NULL;
@@ -652,40 +631,21 @@ static void destroy_cuse_devs(struct bta2dpd_state *st) {
   }
 }
 
+void bta2dpd_audio_poll_wakeup(void) { cuse_poll_wakeup(); }
+
 int bta2dpd_audio_init(struct bta2dpd_state *st) {
-  char dsp_link[128], dsp_target[128];
-  char mix_link[128], mix_target[128];
-  bool need_symlink = false;
   int i, unit;
 
   st->dsp_dev_name[0] = '\0';
   st->mixer_dev_name[0] = '\0';
-  st->dsp_symlink_path[0] = '\0';
-  st->mixer_symlink_path[0] = '\0';
 
+  strlcpy(st->dsp_dev_name, st->cfg.dsp_name, sizeof(st->dsp_dev_name));
   if (parse_dsp_unit(st->cfg.dsp_name, &unit)) {
-    strlcpy(st->dsp_dev_name, st->cfg.dsp_name, sizeof(st->dsp_dev_name));
     snprintf(st->mixer_dev_name, sizeof(st->mixer_dev_name), "mixer%d", unit);
+  } else if (strncmp(st->cfg.dsp_name, "dsp.", 4) == 0 && st->cfg.dsp_name[4] != '\0') {
+    snprintf(st->mixer_dev_name, sizeof(st->mixer_dev_name), "mixer.%s", st->cfg.dsp_name + 4);
   } else {
-    int found = -1;
-
-    for (unit = 10; unit <= 99; unit++) {
-      char dsp_path[64], mix_path[64];
-
-      snprintf(dsp_path, sizeof(dsp_path), "/dev/dsp%d", unit);
-      snprintf(mix_path, sizeof(mix_path), "/dev/mixer%d", unit);
-      if (dev_node_absent(dsp_path) && dev_node_absent(mix_path)) {
-        found = unit;
-        break;
-      }
-    }
-    if (found < 0) {
-      fprintf(stderr, "no free /dev/dsp10..99 unit available\n");
-      return (-1);
-    }
-    snprintf(st->dsp_dev_name, sizeof(st->dsp_dev_name), "dsp%d", found);
-    snprintf(st->mixer_dev_name, sizeof(st->mixer_dev_name), "mixer%d", found);
-    need_symlink = true;
+    snprintf(st->mixer_dev_name, sizeof(st->mixer_dev_name), "mixer.%s", st->cfg.dsp_name);
   }
 
   if (cuse_init() != CUSE_ERR_NONE) {
@@ -706,24 +666,6 @@ int bta2dpd_audio_init(struct bta2dpd_state *st) {
     goto fail;
   }
 
-  if (need_symlink) {
-    snprintf(dsp_link, sizeof(dsp_link), "/dev/%s", st->cfg.dsp_name);
-    snprintf(dsp_target, sizeof(dsp_target), "/dev/%s", st->dsp_dev_name);
-    if (create_dev_symlink(dsp_link, dsp_target) < 0)
-      goto fail;
-    strlcpy(st->dsp_symlink_path, dsp_link, sizeof(st->dsp_symlink_path));
-
-    if (strncmp(st->cfg.dsp_name, "dsp.", 4) == 0 && st->cfg.dsp_name[4] != '\0') {
-      snprintf(mix_link, sizeof(mix_link), "/dev/mixer.%s", st->cfg.dsp_name + 4);
-    } else {
-      snprintf(mix_link, sizeof(mix_link), "/dev/mixer.%s", st->cfg.dsp_name);
-    }
-    snprintf(mix_target, sizeof(mix_target), "/dev/%s", st->mixer_dev_name);
-    if (create_dev_symlink(mix_link, mix_target) < 0)
-      goto fail;
-    strlcpy(st->mixer_symlink_path, mix_link, sizeof(st->mixer_symlink_path));
-  }
-
   cuse_workers_started = 0;
   for (i = 0; i < BTA2DPD_CUSE_WORKERS; i++) {
     if (pthread_create(&cuse_workers[i], NULL, cuse_worker_fn, st) == 0)
@@ -734,15 +676,8 @@ int bta2dpd_audio_init(struct bta2dpd_state *st) {
     goto fail;
   }
 
-  if (st->dsp_symlink_path[0] != '\0') {
-    bta2dpd_log(0,
-                "audio device ready at /dev/%s -> /dev/%s "
-                "(mixer %s -> /dev/%s)\n",
-                st->cfg.dsp_name, st->dsp_dev_name, st->mixer_symlink_path, st->mixer_dev_name);
-  } else {
-    bta2dpd_log(0, "audio device ready at /dev/%s (mixer /dev/%s)\n", st->dsp_dev_name,
-                st->mixer_dev_name);
-  }
+  bta2dpd_log(0, "audio device ready at /dev/%s (mixer /dev/%s)\n", st->dsp_dev_name,
+              st->mixer_dev_name);
   return (0);
 
 fail:
@@ -755,6 +690,7 @@ void bta2dpd_audio_shutdown(struct bta2dpd_state *st) {
   int i;
 
   atomic_store(&st->running, 0);
+  bta2dpd_audio_poll_wakeup();
   destroy_cuse_devs(st);
   (void)cuse_uninit();
   for (i = 0; i < cuse_workers_started; i++)
@@ -765,6 +701,8 @@ void bta2dpd_audio_shutdown(struct bta2dpd_state *st) {
 }
 
 #else /* !__FreeBSD__ */
+
+void bta2dpd_audio_poll_wakeup(void) {}
 
 int bta2dpd_audio_init(struct bta2dpd_state *st) {
 

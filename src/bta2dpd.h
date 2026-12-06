@@ -29,8 +29,6 @@ struct bta2dpd_state {
   struct cuse_dev *mixer_cdev;
   char dsp_dev_name[64];
   char mixer_dev_name[64];
-  char dsp_symlink_path[128];
-  char mixer_symlink_path[128];
 
   pthread_mutex_t lock;
   pthread_cond_t stream_cv;
@@ -52,5 +50,6 @@ struct bta2dpd_state {
 
 int bta2dpd_audio_init(struct bta2dpd_state *st);
 void bta2dpd_audio_shutdown(struct bta2dpd_state *st);
+void bta2dpd_audio_poll_wakeup(void);
 
 #endif /* !BTA2DPD_H_ */

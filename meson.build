@@ -83,32 +83,36 @@ if not msan_mode
     avutil_dep = cc.find_library('avutil', dirs: ['/usr/local/lib'])
   endif
 
+  engine_deps = [bta2dpd_core_dep, avcodec_dep, avutil_dep, threads_dep, m_dep]
+  if is_freebsd
+    bt_dep = cc.find_library('bluetooth')
+    cuse_dep = cc.find_library('cuse')
+    engine_deps += [cuse_dep]
+  endif
+
   bta2dpd_engine_lib = static_library('bta2dpd_engine',
     [
       'src/a2dp_codec.c',
+      'src/audio_cuse.c',
       'src/avdtp_session.c',
     ],
     include_directories: core_inc,
-    dependencies: [bta2dpd_core_dep, avcodec_dep, avutil_dep, threads_dep, m_dep],
+    dependencies: engine_deps,
   )
 
   bta2dpd_engine_dep = declare_dependency(
     link_with: bta2dpd_engine_lib,
     include_directories: core_inc,
-    dependencies: [bta2dpd_core_dep, avcodec_dep, avutil_dep, threads_dep, m_dep],
+    dependencies: engine_deps,
   )
 
   if is_freebsd
-    bt_dep = cc.find_library('bluetooth')
-    cuse_dep = cc.find_library('cuse')
-
     executable('bta2dpd',
       [
         'src/main.c',
-        'src/audio_cuse.c',
         'src/l2cap_freebsd.c',
       ],
-      dependencies: [bta2dpd_engine_dep, bt_dep, cuse_dep],
+      dependencies: [bta2dpd_engine_dep, bt_dep],
       install: true,
       install_dir: get_option('sbindir'),
     )
