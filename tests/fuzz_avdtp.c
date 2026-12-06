@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "avdtp_proto.h"
+#include "avrcp_proto.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
@@ -47,6 +48,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   if (size <= 512U) {
     (void)a2dp_rtp_packetize_aac_latm(&rtp, data, size, 48000U, 2U, 1024U, rtp_out,
                                       sizeof(rtp_out));
+  }
+
+  {
+    struct avrcp_session avrcp;
+    uint8_t avrcp_rsp[128];
+    size_t rsp_len = 0;
+    uint8_t vol = 0;
+
+    avrcp_session_init(&avrcp);
+    (void)avrcp_handle_rx(&avrcp, data, size, avrcp_rsp, sizeof(avrcp_rsp), &rsp_len, &vol);
   }
 
   return 0;

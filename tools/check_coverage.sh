@@ -62,6 +62,7 @@ fi
 
 SOURCES=(
   "${ROOT_DIR}/src/avdtp_proto.c"
+  "${ROOT_DIR}/src/avrcp_proto.c"
   "${ROOT_DIR}/src/a2dp_codec.c"
   "${ROOT_DIR}/src/avdtp_session.c"
   "${ROOT_DIR}/src/config.c"

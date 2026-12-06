@@ -90,9 +90,11 @@ int main(int argc, char **argv) {
     struct a2dp_selected_config sel_cfg;
     uint16_t sig_omtu = 0;
     uint16_t media_omtu = 0;
+    uint16_t avrcp_omtu = 0;
     int hold_fd = -1;
     int sig_fd;
     int media_fd;
+    int avrcp_fd = -1;
 
     if (bta2dpd_ensure_acl_encrypted(&g_state, &hold_fd) < 0) {
       bta2dpd_log(1, "ACL encryption setup failed, retrying...\n");
@@ -130,6 +132,14 @@ int main(int argc, char **argv) {
     }
     g_state.media_fd = media_fd;
 
+    avrcp_fd =
+        bta2dpd_connect_l2cap_timeout(&g_state, &g_state.local_bdaddr, &g_state.cfg.remote_bdaddr,
+                                      AVRCP_PSM, 672, 3000, &avrcp_omtu);
+    if (avrcp_fd < 0) {
+      bta2dpd_log(1, "L2CAP AVRCP connect failed (non-fatal): %s\n", strerror(errno));
+    }
+    g_state.avrcp_fd = avrcp_fd;
+
     if (sel_cfg.codec_type == A2DP_CODEC_AAC) {
       sel_cfg.bitrate = a2dp_aac_cap_bitrate(sel_cfg.bitrate, sel_cfg.sample_rate, media_omtu);
     }
@@ -151,8 +161,11 @@ int main(int argc, char **argv) {
     bta2dpd_run_a2dp_session(&g_state, sig_fd, media_fd, media_omtu, &sess, &sel_cfg);
 
     bta2dpd_remove_state_file(g_state.cfg.state_file);
+    if (avrcp_fd >= 0)
+      close(avrcp_fd);
     close(media_fd);
     close(sig_fd);
+    g_state.avrcp_fd = -1;
     g_state.media_fd = -1;
     g_state.sig_fd = -1;
     bta2dpd_log(0, "A2DP disconnected\n");

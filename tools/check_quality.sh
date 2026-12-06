@@ -34,6 +34,7 @@ ninja -C "${BUILD_DIR}"
 
 PORTABLE_SRCS=(
   "${ROOT_DIR}/src/avdtp_proto.c"
+  "${ROOT_DIR}/src/avrcp_proto.c"
   "${ROOT_DIR}/src/a2dp_codec.c"
   "${ROOT_DIR}/src/avdtp_session.c"
   "${ROOT_DIR}/src/config.c"
@@ -55,6 +56,7 @@ import json, pathlib, shlex, subprocess, sys
 entries = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 portable = {
     "avdtp_proto.c",
+    "avrcp_proto.c",
     "a2dp_codec.c",
     "avdtp_session.c",
     "config.c",

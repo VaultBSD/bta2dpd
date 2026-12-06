@@ -1146,6 +1146,854 @@ static void test_e2e_aac_fragmentation(void) {
   bta2dpd_state_destroy(&st);
 }
 
+struct avrcp_e2e_peer_ctx {
+  int avrcp_fd;
+  bool test_user_set_enforce;
+  bool close_mid_stream;
+  bool send_mute_changed;
+  bool send_step2_changed;
+  int delay_set_vol_ack_ms;
+  uint8_t interim_vol;
+  bool saw_get_caps;
+  bool saw_reg_notify;
+  int reg_notify_count;
+  bool saw_set_abs_vol;
+  uint8_t last_set_vol;
+  uint8_t set_vols[8];
+  int set_vol_count;
+  bool unit_info_ok;
+  bool subunit_info_ok;
+  bool get_caps_comp_ok;
+  bool get_caps_evts_ok;
+  bool pass_through_ok;
+};
+
+static void send_avrcp_msg(int fd, const uint8_t *buf, size_t len) {
+  (void)send(fd, buf, len, MSG_EOR);
+}
+
+static void *avrcp_e2e_peer_fn(void *arg) {
+  struct avrcp_e2e_peer_ctx *ctx = (struct avrcp_e2e_peer_ctx *)arg;
+  bool sent_changed = false;
+
+  for (;;) {
+    struct pollfd pfd = {ctx->avrcp_fd, POLLIN, 0};
+    uint8_t rx[128];
+    ssize_t n;
+    int r = poll(&pfd, 1, 50);
+
+    if (r < 0) {
+      break;
+    }
+    if (r == 0) {
+      continue;
+    }
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+      break;
+    }
+    n = recv(ctx->avrcp_fd, rx, sizeof(rx), 0);
+    if (n <= 0) {
+      break;
+    }
+    if (n < 6) {
+      continue;
+    }
+    {
+      uint8_t lbl = (uint8_t)((rx[0] >> 4) & 0x0FU);
+      uint8_t cr = (uint8_t)((rx[0] >> 1) & 0x01U);
+
+      if (cr == AVCTP_CR_RESPONSE) {
+        if (rx[5] == AVC_OPCODE_UNIT_INFO && n == 11 && rx[3] == AVC_RSP_STABLE
+            && rx[7] == AVC_SUBUNIT_PANEL) {
+          ctx->unit_info_ok = true;
+        } else if (rx[5] == AVC_OPCODE_SUBUNIT_INFO && n == 11 && rx[3] == AVC_RSP_STABLE
+                   && rx[7] == AVC_SUBUNIT_PANEL) {
+          ctx->subunit_info_ok = true;
+        } else if (rx[5] == AVC_OPCODE_PASS_THROUGH && rx[3] == AVC_RSP_NOT_IMPLEMENTED) {
+          ctx->pass_through_ok = true;
+        } else if (rx[5] == AVC_OPCODE_VENDOR_DEPENDENT && n >= 15 && rx[3] == AVC_RSP_STABLE
+                   && rx[9] == AVRCP_PDU_GET_CAPABILITIES) {
+          if (rx[13] == AVRCP_CAP_COMPANY_ID && n == 18) {
+            ctx->get_caps_comp_ok = true;
+          } else if (rx[13] == AVRCP_CAP_EVENTS_SUPPORTED && n == 15 && rx[14] == 0x00U) {
+            ctx->get_caps_evts_ok = true;
+          }
+        }
+        continue;
+      }
+
+      if (rx[5] == AVC_OPCODE_VENDOR_DEPENDENT && n >= 14) {
+        uint8_t pdu = rx[9];
+
+        if (pdu == AVRCP_PDU_GET_CAPABILITIES) {
+          uint8_t rsp[] = {(uint8_t)(((unsigned)lbl << 4) | 0x02U),
+                           0x11,
+                           0x0E,
+                           AVC_RSP_STABLE,
+                           AVC_SUBUNIT_PANEL,
+                           0x00,
+                           0x00,
+                           0x19,
+                           0x58,
+                           AVRCP_PDU_GET_CAPABILITIES,
+                           0x00,
+                           0x00,
+                           0x04,
+                           AVRCP_CAP_EVENTS_SUPPORTED,
+                           0x02,
+                           0x01,
+                           AVRCP_EVENT_VOLUME_CHANGED};
+
+          ctx->saw_get_caps = true;
+          send_avrcp_msg(ctx->avrcp_fd, rsp, sizeof(rsp));
+
+          if (!ctx->test_user_set_enforce && ctx->interim_vol == 0x00U) {
+            uint8_t unit_cmd[] = {0x10, 0x11, 0x0E, 0x01, 0xFF, 0x30, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+            uint8_t sub_cmd[] = {0x20, 0x11, 0x0E, 0x01, 0xFF, 0x31, 0x07, 0xFF, 0xFF, 0xFF, 0xFF};
+            uint8_t gc_comp[] = {0x30, 0x11, 0x0E, 0x01, 0x48, 0x00, 0x00,
+                                 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x02};
+            uint8_t gc_evts[] = {0x40, 0x11, 0x0E, 0x01, 0x48, 0x00, 0x00,
+                                 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x03};
+            uint8_t pt_cmd[] = {0x50, 0x11, 0x0E, 0x00, 0x48, 0x7C, 0x44, 0x00};
+
+            send_avrcp_msg(ctx->avrcp_fd, unit_cmd, sizeof(unit_cmd));
+            send_avrcp_msg(ctx->avrcp_fd, sub_cmd, sizeof(sub_cmd));
+            send_avrcp_msg(ctx->avrcp_fd, gc_comp, sizeof(gc_comp));
+            send_avrcp_msg(ctx->avrcp_fd, gc_evts, sizeof(gc_evts));
+            send_avrcp_msg(ctx->avrcp_fd, pt_cmd, sizeof(pt_cmd));
+          }
+        } else if (pdu == AVRCP_PDU_REGISTER_NOTIFICATION) {
+          uint8_t interim[] = {(uint8_t)(((unsigned)lbl << 4) | 0x02U),
+                               0x11,
+                               0x0E,
+                               AVC_RSP_INTERIM,
+                               AVC_SUBUNIT_PANEL,
+                               0x00,
+                               0x00,
+                               0x19,
+                               0x58,
+                               AVRCP_PDU_REGISTER_NOTIFICATION,
+                               0x00,
+                               0x00,
+                               0x02,
+                               AVRCP_EVENT_VOLUME_CHANGED,
+                               ctx->interim_vol};
+
+          ctx->saw_reg_notify = true;
+          ctx->reg_notify_count++;
+          send_avrcp_msg(ctx->avrcp_fd, interim, sizeof(interim));
+
+          if (ctx->close_mid_stream) {
+            sleep_ms(40);
+            shutdown(ctx->avrcp_fd, SHUT_RDWR);
+            break;
+          }
+          if (ctx->send_mute_changed && ctx->reg_notify_count == 1) {
+            uint8_t chg[] = {0xE2,
+                             0x11,
+                             0x0E,
+                             AVC_RSP_CHANGED,
+                             AVC_SUBUNIT_PANEL,
+                             0x00,
+                             0x00,
+                             0x19,
+                             0x58,
+                             AVRCP_PDU_REGISTER_NOTIFICATION,
+                             0x00,
+                             0x00,
+                             0x02,
+                             AVRCP_EVENT_VOLUME_CHANGED,
+                             0x00U};
+
+            ctx->interim_vol = 0x00U;
+            sleep_ms(30);
+            send_avrcp_msg(ctx->avrcp_fd, chg, sizeof(chg));
+          }
+        } else if (pdu == AVRCP_PDU_SET_ABSOLUTE_VOLUME) {
+          uint8_t vol = (uint8_t)(rx[13] & AVRCP_VOL_MAX);
+          uint8_t acc[] = {(uint8_t)(((unsigned)lbl << 4) | 0x02U),
+                           0x11,
+                           0x0E,
+                           AVC_RSP_ACCEPTED,
+                           AVC_SUBUNIT_PANEL,
+                           0x00,
+                           0x00,
+                           0x19,
+                           0x58,
+                           AVRCP_PDU_SET_ABSOLUTE_VOLUME,
+                           0x00,
+                           0x00,
+                           0x01,
+                           vol};
+
+          ctx->saw_set_abs_vol = true;
+          ctx->last_set_vol = vol;
+          if (ctx->set_vol_count < 8) {
+            ctx->set_vols[ctx->set_vol_count++] = vol;
+          }
+          if (ctx->delay_set_vol_ack_ms > 0) {
+            sleep_ms(ctx->delay_set_vol_ack_ms);
+          }
+          send_avrcp_msg(ctx->avrcp_fd, acc, sizeof(acc));
+
+          if (ctx->send_step2_changed && !sent_changed) {
+            uint8_t chg[] = {0xE2,
+                             0x11,
+                             0x0E,
+                             AVC_RSP_CHANGED,
+                             AVC_SUBUNIT_PANEL,
+                             0x00,
+                             0x00,
+                             0x19,
+                             0x58,
+                             AVRCP_PDU_REGISTER_NOTIFICATION,
+                             0x00,
+                             0x00,
+                             0x02,
+                             AVRCP_EVENT_VOLUME_CHANGED,
+                             0x02U};
+
+            sent_changed = true;
+            ctx->interim_vol = 0x02U;
+            sleep_ms(20);
+            send_avrcp_msg(ctx->avrcp_fd, chg, sizeof(chg));
+          } else if (!sent_changed && ctx->interim_vol == 0x00U && !ctx->test_user_set_enforce) {
+            uint8_t chg[] = {0xF2,
+                             0x11,
+                             0x0E,
+                             AVC_RSP_CHANGED,
+                             AVC_SUBUNIT_PANEL,
+                             0x00,
+                             0x00,
+                             0x19,
+                             0x58,
+                             AVRCP_PDU_REGISTER_NOTIFICATION,
+                             0x00,
+                             0x00,
+                             0x02,
+                             AVRCP_EVENT_VOLUME_CHANGED,
+                             0x60U};
+
+            sent_changed = true;
+            ctx->interim_vol = 0x60U;
+            sleep_ms(30);
+            send_avrcp_msg(ctx->avrcp_fd, chg, sizeof(chg));
+          }
+        }
+      }
+    }
+  }
+  return NULL;
+}
+
+static uint64_t decode_sbc_avg_abs(int med_rx_fd) {
+  const AVCodec *sbc_dec = avcodec_find_decoder(AV_CODEC_ID_SBC);
+  AVCodecContext *dec_ctx = NULL;
+  AVPacket *dp = NULL;
+  AVFrame *df = NULL;
+  uint64_t sum_abs = 0;
+  size_t sample_cnt = 0;
+
+  if (sbc_dec != NULL) {
+    dec_ctx = avcodec_alloc_context3(sbc_dec);
+    dp = av_packet_alloc();
+    df = av_frame_alloc();
+    assert(dec_ctx != NULL && dp != NULL && df != NULL);
+    dec_ctx->sample_rate = 48000;
+    av_channel_layout_default(&dec_ctx->ch_layout, 2);
+    assert(avcodec_open2(dec_ctx, sbc_dec, NULL) == 0);
+  }
+
+  for (;;) {
+    struct pollfd pfd = {med_rx_fd, POLLIN, 0};
+    uint8_t pkt[2048];
+    ssize_t n;
+
+    if (poll(&pfd, 1, 0) <= 0) {
+      break;
+    }
+    n = recv(med_rx_fd, pkt, sizeof(pkt), 0);
+    if (n <= (ssize_t)(A2DP_RTP_HEADER_BYTES + 1)) {
+      continue;
+    }
+    if (dec_ctx != NULL) {
+      uint8_t nframes = (uint8_t)(pkt[A2DP_RTP_HEADER_BYTES] & 0x0FU);
+      size_t pay_len = (size_t)n - A2DP_RTP_HEADER_BYTES - 1U;
+      size_t fsz = (nframes > 0U) ? (pay_len / nframes) : 0U;
+
+      for (uint8_t f = 0; f < nframes && fsz > 0U; f++) {
+        dp->data = pkt + A2DP_RTP_HEADER_BYTES + 1U + (size_t)f * fsz;
+        dp->size = (int)fsz;
+        if (avcodec_send_packet(dec_ctx, dp) == 0) {
+          while (avcodec_receive_frame(dec_ctx, df) == 0) {
+            if (df->format == AV_SAMPLE_FMT_S16P) {
+              const int16_t *ch0 = (const int16_t *)df->data[0];
+
+              for (int i = 0; i < df->nb_samples; i++) {
+                int32_t v = ch0[i];
+
+                sum_abs += (uint64_t)((v < 0) ? -v : v);
+                sample_cnt++;
+              }
+            } else if (df->format == AV_SAMPLE_FMT_S16) {
+              const int16_t *pcm = (const int16_t *)df->data[0];
+
+              for (int i = 0; i < df->nb_samples * 2; i++) {
+                int32_t v = pcm[i];
+
+                sum_abs += (uint64_t)((v < 0) ? -v : v);
+                sample_cnt++;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (dec_ctx != NULL) {
+    av_frame_free(&df);
+    av_packet_free(&dp);
+    avcodec_free_context(&dec_ctx);
+  }
+  return (sample_cnt == 0U) ? 0ULL : (sum_abs / (uint64_t)sample_cnt);
+}
+
+static void push_square_tone(struct bta2dpd_state *st, size_t chunks) {
+  int16_t tone[256 * 2];
+
+  for (size_t i = 0; i < 256U; i++) {
+    int16_t v = ((i % 32U) < 16U) ? 16000 : -16000;
+
+    tone[i * 2U] = v;
+    tone[i * 2U + 1U] = v;
+  }
+  pthread_mutex_lock(&st->audio_mtx);
+  for (size_t k = 0; k < chunks; k++) {
+    bta2dpd_ring_push(&st->tx_ring, tone, 256U);
+  }
+  pthread_mutex_unlock(&st->audio_mtx);
+}
+
+struct avrcp_host_mixer_driver_ctx {
+  struct bta2dpd_state *st;
+  bool trigger_mixer_change;
+  int new_pct;
+  int sleep_before_mixer_ms;
+  int sleep_before_stop_ms;
+};
+
+static void *avrcp_host_mixer_driver_fn(void *arg) {
+  struct avrcp_host_mixer_driver_ctx *d = (struct avrcp_host_mixer_driver_ctx *)arg;
+
+  if (d->trigger_mixer_change) {
+    sleep_ms(d->sleep_before_mixer_ms);
+    atomic_store(&d->st->play_vol_pct, d->new_pct);
+    atomic_fetch_add(&d->st->mixer_mod_cnt, 1);
+  }
+  sleep_ms(d->sleep_before_stop_ms);
+  pthread_mutex_lock(&d->st->lock);
+  d->st->open_clients = 0;
+  pthread_mutex_unlock(&d->st->lock);
+  sleep_ms(70);
+  atomic_store(&d->st->running, 0);
+  return NULL;
+}
+
+static void test_e2e_avrcp_unmute_sync_and_commands(void) {
+  struct bta2dpd_state st;
+  struct avdtp_session sess;
+  struct a2dp_selected_config sel;
+  struct sim_peer_cfg pc;
+  struct avrcp_e2e_peer_ctx av_ctx;
+  struct avrcp_host_mixer_driver_ctx drv;
+  pthread_t peer_th;
+  pthread_t av_th;
+  pthread_t drv_th;
+  int sig_pair[2];
+  int med_pair[2];
+  int avrcp_pair[2];
+
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  make_media_dgram_pair(med_pair);
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, avrcp_pair) == 0);
+  assert(bta2dpd_state_init(&st) == 0);
+  st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+  st.idle_suspend_us = 35000L;
+  st.avrcp_fd = avrcp_pair[0];
+
+  memset(&pc, 0, sizeof(pc));
+  pc.sig_fd = sig_pair[1];
+  assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+  memset(&av_ctx, 0, sizeof(av_ctx));
+  av_ctx.avrcp_fd = avrcp_pair[1];
+  av_ctx.interim_vol = 0x00U;
+  assert(pthread_create(&av_th, NULL, avrcp_e2e_peer_fn, &av_ctx) == 0);
+
+  avdtp_session_init(&sess);
+  assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+  pthread_mutex_lock(&st.lock);
+  st.open_clients = 1;
+  pthread_mutex_unlock(&st.lock);
+  push_square_tone(&st, 15U);
+
+  drv.st = &st;
+  drv.trigger_mixer_change = true;
+  drv.new_pct = 80;
+  drv.sleep_before_mixer_ms = 140;
+  drv.sleep_before_stop_ms = 100;
+  assert(pthread_create(&drv_th, NULL, avrcp_host_mixer_driver_fn, &drv) == 0);
+
+  bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+  pthread_join(drv_th, NULL);
+  stop_peer(av_th, avrcp_pair[0], avrcp_pair[1]);
+  stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+  close(med_pair[0]);
+  close(med_pair[1]);
+
+  assert(av_ctx.saw_get_caps);
+  assert(av_ctx.saw_reg_notify);
+  assert(av_ctx.reg_notify_count >= 2);
+  assert(av_ctx.saw_set_abs_vol);
+  assert(av_ctx.set_vol_count >= 2);
+  assert(av_ctx.set_vols[0] == AVRCP_UNMUTE_DEFAULT_VOL);
+  assert(av_ctx.set_vols[1] == avrcp_pct_to_vol(80));
+  assert(atomic_load(&st.play_vol_pct) == 80);
+  assert(av_ctx.unit_info_ok);
+  assert(av_ctx.subunit_info_ok);
+  assert(av_ctx.get_caps_comp_ok);
+  assert(av_ctx.get_caps_evts_ok);
+  assert(av_ctx.pass_through_ok);
+  bta2dpd_state_destroy(&st);
+}
+
+static void test_e2e_avrcp_adopt_no_double_atten_and_user_set(void) {
+  /* Part A: INTERIM 0x40 -> adopt 50% and keep full-scale PCM (no double attenuation) */
+  {
+    struct bta2dpd_state st;
+    struct avdtp_session sess;
+    struct a2dp_selected_config sel;
+    struct sim_peer_cfg pc;
+    struct avrcp_e2e_peer_ctx av_ctx;
+    struct avrcp_host_mixer_driver_ctx drv;
+    pthread_t peer_th;
+    pthread_t av_th;
+    pthread_t drv_th;
+    int sig_pair[2];
+    int med_pair[2];
+    int avrcp_pair[2];
+    uint64_t avg_abs;
+
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    make_media_dgram_pair(med_pair);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, avrcp_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+    st.idle_suspend_us = 35000L;
+    st.avrcp_fd = avrcp_pair[0];
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+    memset(&av_ctx, 0, sizeof(av_ctx));
+    av_ctx.avrcp_fd = avrcp_pair[1];
+    av_ctx.interim_vol = 0x40U;
+    assert(pthread_create(&av_th, NULL, avrcp_e2e_peer_fn, &av_ctx) == 0);
+
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+    push_square_tone(&st, 15U);
+
+    drv.st = &st;
+    drv.trigger_mixer_change = false;
+    drv.sleep_before_stop_ms = 180;
+    assert(pthread_create(&drv_th, NULL, avrcp_host_mixer_driver_fn, &drv) == 0);
+
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+    pthread_join(drv_th, NULL);
+
+    avg_abs = decode_sbc_avg_abs(med_pair[1]);
+    if (avcodec_find_decoder(AV_CODEC_ID_SBC) != NULL) {
+      assert(avg_abs > 5000ULL);
+    }
+    assert(atomic_load(&st.play_vol_pct) == 50);
+    assert(!av_ctx.saw_set_abs_vol);
+
+    stop_peer(av_th, avrcp_pair[0], avrcp_pair[1]);
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[0]);
+    close(med_pair[1]);
+    bta2dpd_state_destroy(&st);
+  }
+
+  /* Part B: user_set=true enforces target volume on INTERIM, and vol==0 still software-mutes */
+  {
+    struct bta2dpd_state st;
+    struct avdtp_session sess;
+    struct a2dp_selected_config sel;
+    struct sim_peer_cfg pc;
+    struct avrcp_e2e_peer_ctx av_ctx;
+    struct avrcp_host_mixer_driver_ctx drv;
+    pthread_t peer_th;
+    pthread_t av_th;
+    pthread_t drv_th;
+    int sig_pair[2];
+    int med_pair[2];
+    int avrcp_pair[2];
+    uint64_t avg_abs;
+
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    make_media_dgram_pair(med_pair);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, avrcp_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+    st.idle_suspend_us = 35000L;
+    st.avrcp_fd = avrcp_pair[0];
+    atomic_store(&st.play_vol_pct, 0);
+    atomic_store(&st.play_vol_user_set, true);
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+    memset(&av_ctx, 0, sizeof(av_ctx));
+    av_ctx.avrcp_fd = avrcp_pair[1];
+    av_ctx.test_user_set_enforce = true;
+    av_ctx.interim_vol = 0x50U;
+    assert(pthread_create(&av_th, NULL, avrcp_e2e_peer_fn, &av_ctx) == 0);
+
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+    push_square_tone(&st, 10U);
+
+    drv.st = &st;
+    drv.trigger_mixer_change = false;
+    drv.sleep_before_stop_ms = 140;
+    assert(pthread_create(&drv_th, NULL, avrcp_host_mixer_driver_fn, &drv) == 0);
+
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+    pthread_join(drv_th, NULL);
+
+    avg_abs = decode_sbc_avg_abs(med_pair[1]);
+    if (avcodec_find_decoder(AV_CODEC_ID_SBC) != NULL) {
+      assert(avg_abs == 0ULL);
+    }
+    assert(av_ctx.saw_set_abs_vol);
+    assert(av_ctx.last_set_vol == 0U);
+
+    stop_peer(av_th, avrcp_pair[0], avrcp_pair[1]);
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[0]);
+    close(med_pair[1]);
+    bta2dpd_state_destroy(&st);
+  }
+}
+
+static void test_e2e_avrcp_mid_stream_close_fallback(void) {
+  struct bta2dpd_state st;
+  struct avdtp_session sess;
+  struct a2dp_selected_config sel;
+  struct sim_peer_cfg pc;
+  struct avrcp_e2e_peer_ctx av_ctx;
+  struct avrcp_host_mixer_driver_ctx drv;
+  pthread_t peer_th;
+  pthread_t av_th;
+  pthread_t drv_th;
+  int sig_pair[2];
+  int med_pair[2];
+  int avrcp_pair[2];
+  uint64_t avg_abs;
+
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  make_media_dgram_pair(med_pair);
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, avrcp_pair) == 0);
+  assert(bta2dpd_state_init(&st) == 0);
+  st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+  st.idle_suspend_us = 35000L;
+  st.avrcp_fd = avrcp_pair[0];
+
+  memset(&pc, 0, sizeof(pc));
+  pc.sig_fd = sig_pair[1];
+  assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+  memset(&av_ctx, 0, sizeof(av_ctx));
+  av_ctx.avrcp_fd = avrcp_pair[1];
+  av_ctx.close_mid_stream = true;
+  av_ctx.interim_vol = 0x26U; /* 30% */
+  assert(pthread_create(&av_th, NULL, avrcp_e2e_peer_fn, &av_ctx) == 0);
+
+  avdtp_session_init(&sess);
+  assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+  pthread_mutex_lock(&st.lock);
+  st.open_clients = 1;
+  pthread_mutex_unlock(&st.lock);
+  push_square_tone(&st, 20U);
+
+  drv.st = &st;
+  drv.trigger_mixer_change = false;
+  drv.sleep_before_stop_ms = 160;
+  assert(pthread_create(&drv_th, NULL, avrcp_host_mixer_driver_fn, &drv) == 0);
+
+  bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+  pthread_join(drv_th, NULL);
+
+  avg_abs = decode_sbc_avg_abs(med_pair[1]);
+  if (avcodec_find_decoder(AV_CODEC_ID_SBC) != NULL) {
+    assert(avg_abs > 1000ULL && avg_abs < 8000ULL);
+  }
+  assert(atomic_load(&st.play_vol_pct) == 30);
+
+  stop_peer(av_th, avrcp_pair[0], avrcp_pair[1]);
+  stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+  close(med_pair[0]);
+  close(med_pair[1]);
+  bta2dpd_state_destroy(&st);
+
+  /* Immediate closed avrcp_fd detaches on initial send failure without interrupting A2DP */
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  make_media_dgram_pair(med_pair);
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, avrcp_pair) == 0);
+  close(avrcp_pair[1]);
+  assert(bta2dpd_state_init(&st) == 0);
+  st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+  st.idle_suspend_us = 35000L;
+  st.avrcp_fd = avrcp_pair[0];
+  memset(&pc, 0, sizeof(pc));
+  pc.sig_fd = sig_pair[1];
+  assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+  avdtp_session_init(&sess);
+  assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+  pthread_mutex_lock(&st.lock);
+  st.open_clients = 1;
+  pthread_mutex_unlock(&st.lock);
+  push_square_tone(&st, 15U);
+  drv.st = &st;
+  drv.trigger_mixer_change = false;
+  drv.sleep_before_stop_ms = 120;
+  assert(pthread_create(&drv_th, NULL, avrcp_host_mixer_driver_fn, &drv) == 0);
+  bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+  pthread_join(drv_th, NULL);
+  assert(decode_sbc_avg_abs(med_pair[1]) > 5000ULL);
+  stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+  close(avrcp_pair[0]);
+  close(med_pair[0]);
+  close(med_pair[1]);
+  bta2dpd_state_destroy(&st);
+}
+
+static void *rapid_slider_driver_fn(void *arg) {
+  struct bta2dpd_state *st = (struct bta2dpd_state *)arg;
+
+  sleep_ms(60);
+  atomic_store(&st->play_vol_pct, 80);
+  atomic_fetch_add(&st->mixer_mod_cnt, 1);
+  sleep_ms(25);
+  atomic_store(&st->play_vol_pct, 63);
+  atomic_fetch_add(&st->mixer_mod_cnt, 1);
+  sleep_ms(120);
+  pthread_mutex_lock(&st->lock);
+  st->open_clients = 0;
+  pthread_mutex_unlock(&st->lock);
+  sleep_ms(70);
+  atomic_store(&st->running, 0);
+  return NULL;
+}
+
+static void test_e2e_avrcp_edge_sync_cases(void) {
+  /* Case 1: Headset mute CHANGED 0x00 -> re-reg INTERIM 0x00 stays 0% without 0x50 bounce */
+  {
+    struct bta2dpd_state st;
+    struct avdtp_session sess;
+    struct a2dp_selected_config sel;
+    struct sim_peer_cfg pc;
+    struct avrcp_e2e_peer_ctx av_ctx;
+    struct avrcp_host_mixer_driver_ctx drv;
+    pthread_t peer_th;
+    pthread_t av_th;
+    pthread_t drv_th;
+    int sig_pair[2];
+    int med_pair[2];
+    int avrcp_pair[2];
+
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    make_media_dgram_pair(med_pair);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, avrcp_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+    st.idle_suspend_us = 35000L;
+    st.avrcp_fd = avrcp_pair[0];
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+    memset(&av_ctx, 0, sizeof(av_ctx));
+    av_ctx.avrcp_fd = avrcp_pair[1];
+    av_ctx.interim_vol = 0x50U;
+    av_ctx.send_mute_changed = true;
+    assert(pthread_create(&av_th, NULL, avrcp_e2e_peer_fn, &av_ctx) == 0);
+
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+    push_square_tone(&st, 10U);
+
+    drv.st = &st;
+    drv.trigger_mixer_change = false;
+    drv.sleep_before_stop_ms = 140;
+    assert(pthread_create(&drv_th, NULL, avrcp_host_mixer_driver_fn, &drv) == 0);
+
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+    pthread_join(drv_th, NULL);
+
+    assert(av_ctx.reg_notify_count == 2);
+    assert(!av_ctx.saw_set_abs_vol);
+    assert(atomic_load(&st.play_vol_pct) == 0);
+
+    stop_peer(av_th, avrcp_pair[0], avrcp_pair[1]);
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[0]);
+    close(med_pair[1]);
+    bta2dpd_state_destroy(&st);
+  }
+
+  /* Case 2: user_set + CHANGED 0x02 -> re-reg INTERIM 0x02 clears user_set & does NOT echo 0x03 */
+  {
+    struct bta2dpd_state st;
+    struct avdtp_session sess;
+    struct a2dp_selected_config sel;
+    struct sim_peer_cfg pc;
+    struct avrcp_e2e_peer_ctx av_ctx;
+    struct avrcp_host_mixer_driver_ctx drv;
+    pthread_t peer_th;
+    pthread_t av_th;
+    pthread_t drv_th;
+    int sig_pair[2];
+    int med_pair[2];
+    int avrcp_pair[2];
+
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    make_media_dgram_pair(med_pair);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, avrcp_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+    st.idle_suspend_us = 35000L;
+    st.avrcp_fd = avrcp_pair[0];
+    atomic_store(&st.play_vol_pct, 40);
+    atomic_store(&st.play_vol_user_set, true);
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+    memset(&av_ctx, 0, sizeof(av_ctx));
+    av_ctx.avrcp_fd = avrcp_pair[1];
+    av_ctx.interim_vol = 0x50U;
+    av_ctx.send_step2_changed = true;
+    assert(pthread_create(&av_th, NULL, avrcp_e2e_peer_fn, &av_ctx) == 0);
+
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+    push_square_tone(&st, 10U);
+
+    drv.st = &st;
+    drv.trigger_mixer_change = false;
+    drv.sleep_before_stop_ms = 140;
+    assert(pthread_create(&drv_th, NULL, avrcp_host_mixer_driver_fn, &drv) == 0);
+
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+    pthread_join(drv_th, NULL);
+
+    assert(av_ctx.reg_notify_count == 2);
+    assert(av_ctx.set_vol_count == 1);
+    assert(av_ctx.set_vols[0] == avrcp_pct_to_vol(40));
+    assert(atomic_load(&st.play_vol_pct) == 2);
+    assert(!atomic_load(&st.play_vol_user_set));
+
+    stop_peer(av_th, avrcp_pair[0], avrcp_pair[1]);
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[0]);
+    close(med_pair[1]);
+    bta2dpd_state_destroy(&st);
+  }
+
+  /* Case 3: Rapid slider 63% -> 80% -> 63% while ACCEPTED is in-flight sends both 0x66 and 0x50 */
+  {
+    struct bta2dpd_state st;
+    struct avdtp_session sess;
+    struct a2dp_selected_config sel;
+    struct sim_peer_cfg pc;
+    struct avrcp_e2e_peer_ctx av_ctx;
+    pthread_t peer_th;
+    pthread_t av_th;
+    pthread_t drv_th;
+    int sig_pair[2];
+    int med_pair[2];
+    int avrcp_pair[2];
+
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    make_media_dgram_pair(med_pair);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, avrcp_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+    st.idle_suspend_us = 35000L;
+    st.avrcp_fd = avrcp_pair[0];
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+    memset(&av_ctx, 0, sizeof(av_ctx));
+    av_ctx.avrcp_fd = avrcp_pair[1];
+    av_ctx.interim_vol = 0x50U;
+    av_ctx.delay_set_vol_ack_ms = 60;
+    assert(pthread_create(&av_th, NULL, avrcp_e2e_peer_fn, &av_ctx) == 0);
+
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+    push_square_tone(&st, 15U);
+
+    assert(pthread_create(&drv_th, NULL, rapid_slider_driver_fn, &st) == 0);
+
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+    pthread_join(drv_th, NULL);
+
+    assert(av_ctx.set_vol_count == 2);
+    assert(av_ctx.set_vols[0] == avrcp_pct_to_vol(80));
+    assert(av_ctx.set_vols[1] == avrcp_pct_to_vol(63));
+    assert(atomic_load(&st.play_vol_pct) == 63);
+
+    stop_peer(av_th, avrcp_pair[0], avrcp_pair[1]);
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[0]);
+    close(med_pair[1]);
+    bta2dpd_state_destroy(&st);
+  }
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
   run_e2e_variant(false);
@@ -1156,6 +2004,10 @@ int main(void) {
   test_send_media_packet_resilience();
   test_e2e_volume_attenuation();
   test_e2e_aac_fragmentation();
+  test_e2e_avrcp_unmute_sync_and_commands();
+  test_e2e_avrcp_adopt_no_double_atten_and_user_set();
+  test_e2e_avrcp_mid_stream_close_fallback();
+  test_e2e_avrcp_edge_sync_cases();
   puts("test_session_e2e: PASS");
   return 0;
 }

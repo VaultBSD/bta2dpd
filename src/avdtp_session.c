@@ -26,12 +26,14 @@ int bta2dpd_state_init(struct bta2dpd_state *st) {
   bta2dpd_config_init(&st->cfg);
   st->sig_fd = -1;
   st->media_fd = -1;
+  st->avrcp_fd = -1;
   atomic_init(&st->running, 1);
   atomic_init(&st->active_rate, st->cfg.sample_rate);
   st->idle_suspend_us = 250000L;
   st->transact_timeout_ms = 5000;
   atomic_init(&st->play_vol_pct, 100);
   atomic_init(&st->mixer_mod_cnt, 0);
+  atomic_init(&st->play_vol_user_set, false);
   if (pthread_mutex_init(&st->lock, NULL) != 0) {
     return -1;
   }
@@ -412,12 +414,119 @@ static int emit_media_packet(const uint8_t *pkt, size_t pkt_len, void *user) {
   return bta2dpd_send_media_packet(media_fd, pkt, pkt_len);
 }
 
+static void avrcp_detach(int *avrcp_fd, struct avrcp_session *avrcp) {
+  *avrcp_fd = -1;
+  avrcp->abs_vol_supported = false;
+  avrcp->vol_notify_registered = false;
+  avrcp->initial_vol_synced = false;
+}
+
+static void avrcp_send_pkt(int *avrcp_fd, struct avrcp_session *avrcp, const uint8_t *pkt,
+                           size_t len) {
+  if (send(*avrcp_fd, pkt, len, 0) < 0 && errno != EAGAIN && errno != ENOBUFS) {
+    avrcp_detach(avrcp_fd, avrcp);
+  }
+}
+
+static void avrcp_send_set_volume(int *avrcp_fd, struct avrcp_session *avrcp, uint8_t vol) {
+  uint8_t pkt[24];
+  int len = avrcp_build_set_absolute_volume(avrcp_session_next_label(avrcp), vol, pkt, sizeof(pkt));
+
+  if (len > 0) {
+    avrcp_send_pkt(avrcp_fd, avrcp, pkt, (size_t)len);
+    if (*avrcp_fd >= 0) {
+      avrcp->last_peer_vol = (uint8_t)(vol & AVRCP_VOL_MAX);
+      avrcp->has_peer_vol = true;
+    }
+  }
+}
+
+static void avrcp_send_register_vol_notify(int *avrcp_fd, struct avrcp_session *avrcp) {
+  uint8_t pkt[24];
+  int len = avrcp_build_register_notification(avrcp_session_next_label(avrcp),
+                                              AVRCP_EVENT_VOLUME_CHANGED, pkt, sizeof(pkt));
+
+  if (len > 0) {
+    avrcp_send_pkt(avrcp_fd, avrcp, pkt, (size_t)len);
+  }
+}
+
+static void avrcp_on_rx(struct bta2dpd_state *st, int *avrcp_fd, struct avrcp_session *avrcp,
+                        int *last_mixer_mod) {
+  uint8_t rx[512];
+  uint8_t rsp[128];
+  size_t rsp_len = 0;
+  uint8_t peer_vol = 0;
+  ssize_t n = recv(*avrcp_fd, rx, sizeof(rx), 0);
+
+  if (n <= 0) {
+    avrcp_detach(avrcp_fd, avrcp);
+    return;
+  }
+
+  switch (avrcp_handle_rx(avrcp, rx, (size_t)n, rsp, sizeof(rsp), &rsp_len, &peer_vol)) {
+  case AVRCP_ACT_SEND_RSP:
+    avrcp_send_pkt(avrcp_fd, avrcp, rsp, rsp_len);
+    break;
+
+  case AVRCP_ACT_VOL_INTERIM:
+    if (!avrcp->initial_vol_synced) {
+      avrcp->initial_vol_synced = true;
+      if (atomic_load(&st->play_vol_user_set)) {
+        int mod_snap = atomic_load(&st->mixer_mod_cnt);
+        int cur_pct = bta2dpd_clamp_vol_pct(atomic_load(&st->play_vol_pct));
+        uint8_t target_vol = avrcp_pct_to_vol(cur_pct);
+
+        if (target_vol != peer_vol) {
+          avrcp_send_set_volume(avrcp_fd, avrcp, target_vol);
+        }
+        *last_mixer_mod = mod_snap;
+      } else if (peer_vol == 0U) {
+        int unmute_pct = avrcp_vol_to_pct(AVRCP_UNMUTE_DEFAULT_VOL);
+
+        avrcp_send_set_volume(avrcp_fd, avrcp, AVRCP_UNMUTE_DEFAULT_VOL);
+        atomic_store(&st->play_vol_pct, unmute_pct);
+        *last_mixer_mod = atomic_fetch_add(&st->mixer_mod_cnt, 1) + 1;
+      } else {
+        int adopted_pct = avrcp_vol_to_pct(peer_vol);
+
+        atomic_store(&st->play_vol_pct, adopted_pct);
+        *last_mixer_mod = atomic_fetch_add(&st->mixer_mod_cnt, 1) + 1;
+      }
+    } else if (atomic_load(&st->mixer_mod_cnt) == *last_mixer_mod) {
+      int adopted_pct = avrcp_vol_to_pct(peer_vol);
+
+      if (atomic_load(&st->play_vol_pct) != adopted_pct) {
+        atomic_store(&st->play_vol_pct, adopted_pct);
+        *last_mixer_mod = atomic_fetch_add(&st->mixer_mod_cnt, 1) + 1;
+      }
+    }
+    break;
+
+  case AVRCP_ACT_VOL_CHANGED: {
+    int adopted_pct = avrcp_vol_to_pct(peer_vol);
+
+    atomic_store(&st->play_vol_user_set, false);
+    atomic_store(&st->play_vol_pct, adopted_pct);
+    *last_mixer_mod = atomic_fetch_add(&st->mixer_mod_cnt, 1) + 1;
+    avrcp_send_register_vol_notify(avrcp_fd, avrcp);
+    break;
+  }
+
+  case AVRCP_ACT_VOL_ACCEPTED:
+  case AVRCP_ACT_NONE:
+  default:
+    break;
+  }
+}
+
 void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd,
                               uint16_t media_omtu, struct avdtp_session *sess,
                               const struct a2dp_selected_config *cfg) {
   struct a2dp_selected_config run_cfg;
   struct a2dp_codec_ctx codec;
   struct a2dp_rtp_state rtp;
+  struct avrcp_session avrcp;
   struct timespec next_tx;
   struct timespec idle_since;
   struct timespec now;
@@ -427,6 +536,8 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
   size_t frames_per_pkt = 1U;
   size_t pkt_samples;
   long interval_ns;
+  int avrcp_fd;
+  int last_mixer_mod;
   bool tx_primed = false;
   bool idle_pending = false;
   int16_t last_l = 0;
@@ -435,6 +546,10 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
   if (st == NULL || sess == NULL || cfg == NULL || sig_fd < 0 || media_fd < 0) {
     return;
   }
+
+  avrcp_fd = st->avrcp_fd;
+  avrcp_session_init(&avrcp);
+  last_mixer_mod = atomic_load(&st->mixer_mod_cnt);
 
   run_cfg = *cfg;
   if (run_cfg.codec_type == A2DP_CODEC_AAC) {
@@ -473,8 +588,21 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
   clock_gettime(CLOCK_MONOTONIC, &next_tx);
   memset(&idle_since, 0, sizeof(idle_since));
 
+  if (avrcp_fd >= 0) {
+    uint8_t pkt[24];
+    int len = avrcp_build_get_capabilities(avrcp_session_next_label(&avrcp),
+                                           AVRCP_CAP_EVENTS_SUPPORTED, pkt, sizeof(pkt));
+    if (len > 0) {
+      avrcp_send_pkt(&avrcp_fd, &avrcp, pkt, (size_t)len);
+    }
+    if (avrcp_fd >= 0) {
+      avrcp_send_register_vol_notify(&avrcp_fd, &avrcp);
+    }
+  }
+
   while (atomic_load(&st->running) != 0 && sess->state != AVDTP_STATE_IDLE) {
-    struct pollfd pfd;
+    struct pollfd pfds[2];
+    nfds_t nfds = 1;
     int clients;
     int r;
     int wait_ms = 20;
@@ -547,21 +675,27 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
       }
     }
 
-    pfd.fd = sig_fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    r = poll(&pfd, 1, wait_ms);
+    pfds[0].fd = sig_fd;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    if (avrcp_fd >= 0) {
+      pfds[1].fd = avrcp_fd;
+      pfds[1].events = POLLIN;
+      pfds[1].revents = 0;
+      nfds = 2;
+    }
+    r = poll(pfds, nfds, wait_ms);
     if (r < 0) {
       if (errno == EINTR) {
         continue;
       }
       break;
     }
-    if (r > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0
-        && (pfd.revents & POLLIN) == 0) {
+    if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0
+        && (pfds[0].revents & POLLIN) == 0) {
       break;
     }
-    if (r > 0 && (pfd.revents & POLLIN) != 0) {
+    if (r > 0 && (pfds[0].revents & POLLIN) != 0) {
       uint8_t rx[1024];
       uint8_t rlbl = 0;
       uint8_t mtype = 0;
@@ -584,6 +718,36 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
       }
     }
 
+    if (r > 0 && nfds == 2 && avrcp_fd >= 0) {
+      if ((pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0
+          && (pfds[1].revents & POLLIN) == 0) {
+        avrcp_detach(&avrcp_fd, &avrcp);
+      } else if ((pfds[1].revents & POLLIN) != 0) {
+        for (int drain = 0; drain < 16 && avrcp_fd >= 0; drain++) {
+          struct pollfd apfd = {avrcp_fd, POLLIN, 0};
+
+          if (drain > 0 && (poll(&apfd, 1, 0) <= 0 || (apfd.revents & POLLIN) == 0)) {
+            break;
+          }
+          avrcp_on_rx(st, &avrcp_fd, &avrcp, &last_mixer_mod);
+        }
+      }
+    }
+
+    if (avrcp_fd >= 0) {
+      int cur_mod = atomic_load(&st->mixer_mod_cnt);
+
+      if (cur_mod != last_mixer_mod) {
+        int pct = bta2dpd_clamp_vol_pct(atomic_load(&st->play_vol_pct));
+        uint8_t target_vol = avrcp_pct_to_vol(pct);
+
+        last_mixer_mod = cur_mod;
+        if (avrcp.abs_vol_supported && (!avrcp.has_peer_vol || avrcp.last_peer_vol != target_vol)) {
+          avrcp_send_set_volume(&avrcp_fd, &avrcp, target_vol);
+        }
+      }
+    }
+
     if (sess->state != AVDTP_STATE_STREAMING) {
       continue;
     }
@@ -601,7 +765,13 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
       if (popped > 0U || ring_free_after >= 512U) {
         bta2dpd_audio_poll_wakeup();
       }
-      bta2dpd_apply_volume(pcm_buf, pkt_samples * 2U, atomic_load(&st->play_vol_pct));
+      {
+        int vol_pct = atomic_load(&st->play_vol_pct);
+
+        if (!avrcp.abs_vol_supported || vol_pct == 0) {
+          bta2dpd_apply_volume(pcm_buf, pkt_samples * 2U, vol_pct);
+        }
+      }
     }
 
     if (run_cfg.codec_type == A2DP_CODEC_SBC) {

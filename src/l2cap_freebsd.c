@@ -300,11 +300,13 @@ int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st, int *hold_fd_out) {
   return 0;
 }
 
-int bta2dpd_connect_l2cap(struct bta2dpd_state *st, const bdaddr_t *local, const bdaddr_t *remote,
-                          uint16_t psm, uint16_t imtu_req, uint16_t *omtu_out) {
+int bta2dpd_connect_l2cap_timeout(struct bta2dpd_state *st, const bdaddr_t *local,
+                                  const bdaddr_t *remote, uint16_t psm, uint16_t imtu_req,
+                                  int timeout_ms, uint16_t *omtu_out) {
   struct sockaddr_l2cap sa;
   struct timespec start;
   struct timespec now;
+  long timeout_us = (timeout_ms > 0) ? ((long)timeout_ms * 1000L) : 30000000L;
   uint16_t mtu;
   socklen_t optlen;
   int flags;
@@ -350,7 +352,7 @@ int bta2dpd_connect_l2cap(struct bta2dpd_state *st, const bdaddr_t *local, const
       int r;
 
       clock_gettime(CLOCK_MONOTONIC, &now);
-      if (bta2dpd_timespec_diff_us(&now, &start) >= 30000000L) {
+      if (bta2dpd_timespec_diff_us(&now, &start) >= timeout_us) {
         errno = ETIMEDOUT;
         close(fd);
         return -1;
@@ -422,6 +424,11 @@ int bta2dpd_connect_l2cap(struct bta2dpd_state *st, const bdaddr_t *local, const
   if (omtu_out != NULL)
     *omtu_out = mtu;
   return fd;
+}
+
+int bta2dpd_connect_l2cap(struct bta2dpd_state *st, const bdaddr_t *local, const bdaddr_t *remote,
+                          uint16_t psm, uint16_t imtu_req, uint16_t *omtu_out) {
+  return bta2dpd_connect_l2cap_timeout(st, local, remote, psm, imtu_req, 30000, omtu_out);
 }
 
 #endif /* __FreeBSD__ */

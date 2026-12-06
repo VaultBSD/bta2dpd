@@ -212,6 +212,7 @@ static bool handle_mixer_ioctl(struct bta2dpd_state *st, unsigned long cmd,
     int pct = bta2dpd_oss_vol_to_pct(data->val);
 
     atomic_store(&st->play_vol_pct, pct);
+    atomic_store(&st->play_vol_user_set, true);
     atomic_fetch_add(&st->mixer_mod_cnt, 1);
     data->val = pct | (pct << 8);
     return (true);

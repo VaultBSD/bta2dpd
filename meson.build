@@ -60,6 +60,7 @@ core_inc = include_directories('src')
 bta2dpd_core_lib = static_library('bta2dpd_core',
   [
     'src/avdtp_proto.c',
+    'src/avrcp_proto.c',
     'src/config.c',
     'src/ring.c',
   ],
@@ -124,6 +125,7 @@ if get_option('tests')
   test_msan_core = executable('test_msan_core',
     [
       'tests/test_avdtp_proto.c',
+      'tests/test_avrcp_proto.c',
       'tests/test_ring_config.c',
       'tests/test_msan_main.c',
     ],
@@ -138,6 +140,13 @@ if get_option('tests')
       dependencies: [bta2dpd_core_dep],
     )
     test('avdtp_proto', test_proto, suite: 'unit')
+
+    test_avrcp = executable('test_avrcp_proto',
+      ['tests/test_avrcp_proto.c'],
+      c_args: ['-DBTA2DPD_TEST_STANDALONE'],
+      dependencies: [bta2dpd_core_dep],
+    )
+    test('avrcp_proto', test_avrcp, suite: 'unit')
 
     test_rc = executable('test_ring_config',
       ['tests/test_ring_config.c'],

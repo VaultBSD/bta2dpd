@@ -15,6 +15,7 @@
 
 #include "a2dp_codec.h"
 #include "avdtp_proto.h"
+#include "avrcp_proto.h"
 #include "config.h"
 #include "ring.h"
 
@@ -25,6 +26,7 @@ struct bta2dpd_state {
   bdaddr_t local_bdaddr;
   int sig_fd;
   int media_fd;
+  int avrcp_fd;
   struct cuse_dev *cdev;
   struct cuse_dev *mixer_cdev;
   char dsp_dev_name[80];
@@ -46,6 +48,7 @@ struct bta2dpd_state {
 
   _Atomic int play_vol_pct; /* 0..100 */
   _Atomic int mixer_mod_cnt;
+  _Atomic bool play_vol_user_set;
 
   struct bta2dpd_ring tx_ring; /* DSP write -> BT air */
 };
