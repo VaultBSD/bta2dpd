@@ -1179,7 +1179,7 @@ static void *avrcp_e2e_peer_fn(void *arg) {
 
   for (;;) {
     struct pollfd pfd = {ctx->avrcp_fd, POLLIN, 0};
-    uint8_t rx[128];
+    uint8_t rx[512];
     ssize_t n;
     int r = poll(&pfd, 1, 50);
 
@@ -1196,78 +1196,125 @@ static void *avrcp_e2e_peer_fn(void *arg) {
     if (n <= 0) {
       break;
     }
-    if (n < 6) {
-      continue;
-    }
+
     {
-      uint8_t lbl = (uint8_t)((rx[0] >> 4) & 0x0FU);
-      uint8_t cr = (uint8_t)((rx[0] >> 1) & 0x01U);
+      size_t off = 0U;
+      bool stop_peer_loop = false;
 
-      if (cr == AVCTP_CR_RESPONSE) {
-        if (rx[5] == AVC_OPCODE_UNIT_INFO && n == 11 && rx[3] == AVC_RSP_STABLE
-            && rx[7] == AVC_SUBUNIT_PANEL) {
-          atomic_store(&ctx->unit_info_ok, true);
-        } else if (rx[5] == AVC_OPCODE_SUBUNIT_INFO && n == 11 && rx[3] == AVC_RSP_STABLE
-                   && rx[7] == AVC_SUBUNIT_PANEL) {
-          atomic_store(&ctx->subunit_info_ok, true);
-        } else if (rx[5] == AVC_OPCODE_PASS_THROUGH && rx[3] == AVC_RSP_NOT_IMPLEMENTED) {
-          atomic_store(&ctx->pass_through_ok, true);
-        } else if (rx[5] == AVC_OPCODE_VENDOR_DEPENDENT && n >= 15 && rx[3] == AVC_RSP_STABLE
-                   && rx[9] == AVRCP_PDU_GET_CAPABILITIES) {
-          if (rx[13] == AVRCP_CAP_COMPANY_ID && n == 18) {
-            atomic_store(&ctx->get_caps_comp_ok, true);
-          } else if (rx[13] == AVRCP_CAP_EVENTS_SUPPORTED && n == 15 && rx[14] == 0x00U) {
-            atomic_store(&ctx->get_caps_evts_ok, true);
+      while (off + 6U <= (size_t)n && !stop_peer_loop) {
+        const uint8_t *p = rx + off;
+        size_t rem = (size_t)n - off;
+        size_t pkt_len = rem;
+        uint8_t lbl = (uint8_t)((p[0] >> 4) & 0x0FU);
+        uint8_t cr = (uint8_t)((p[0] >> 1) & 0x01U);
+
+        if (p[5] == AVC_OPCODE_VENDOR_DEPENDENT && rem >= 13U) {
+          uint16_t plen = (uint16_t)(((uint16_t)p[11] << 8) | p[12]);
+          size_t vlen = 13U + (size_t)plen;
+          if (vlen <= rem) {
+            pkt_len = vlen;
           }
+        } else if ((p[5] == AVC_OPCODE_UNIT_INFO || p[5] == AVC_OPCODE_SUBUNIT_INFO)
+                   && rem >= 11U) {
+          pkt_len = 11U;
+        } else if (p[5] == AVC_OPCODE_PASS_THROUGH && rem >= 8U) {
+          pkt_len = 8U;
         }
-        continue;
-      }
+        off += pkt_len;
 
-      if (rx[5] == AVC_OPCODE_VENDOR_DEPENDENT && n >= 14) {
-        uint8_t pdu = rx[9];
-
-        if (pdu == AVRCP_PDU_GET_CAPABILITIES) {
-          uint8_t rsp[] = {(uint8_t)(((unsigned)lbl << 4) | 0x02U),
-                           0x11,
-                           0x0E,
-                           AVC_RSP_STABLE,
-                           AVC_SUBUNIT_PANEL,
-                           0x00,
-                           0x00,
-                           0x19,
-                           0x58,
-                           AVRCP_PDU_GET_CAPABILITIES,
-                           0x00,
-                           0x00,
-                           0x04,
-                           AVRCP_CAP_EVENTS_SUPPORTED,
-                           0x02,
-                           0x01,
-                           AVRCP_EVENT_VOLUME_CHANGED};
-
-          atomic_store(&ctx->saw_get_caps, true);
-          send_avrcp_msg(ctx->avrcp_fd, rsp, sizeof(rsp));
-
-          if (!ctx->test_user_set_enforce && ctx->interim_vol == 0x00U) {
-            uint8_t unit_cmd[] = {0x10, 0x11, 0x0E, 0x01, 0xFF, 0x30, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-            uint8_t sub_cmd[] = {0x20, 0x11, 0x0E, 0x01, 0xFF, 0x31, 0x07, 0xFF, 0xFF, 0xFF, 0xFF};
-            uint8_t gc_comp[] = {0x30, 0x11, 0x0E, 0x01, 0x48, 0x00, 0x00,
-                                 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x02};
-            uint8_t gc_evts[] = {0x40, 0x11, 0x0E, 0x01, 0x48, 0x00, 0x00,
-                                 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x03};
-            uint8_t pt_cmd[] = {0x50, 0x11, 0x0E, 0x00, 0x48, 0x7C, 0x44, 0x00};
-
-            send_avrcp_msg(ctx->avrcp_fd, unit_cmd, sizeof(unit_cmd));
-            send_avrcp_msg(ctx->avrcp_fd, sub_cmd, sizeof(sub_cmd));
-            send_avrcp_msg(ctx->avrcp_fd, gc_comp, sizeof(gc_comp));
-            send_avrcp_msg(ctx->avrcp_fd, gc_evts, sizeof(gc_evts));
-            send_avrcp_msg(ctx->avrcp_fd, pt_cmd, sizeof(pt_cmd));
+        if (cr == AVCTP_CR_RESPONSE) {
+          if (p[5] == AVC_OPCODE_UNIT_INFO && pkt_len == 11U && p[3] == AVC_RSP_STABLE
+              && p[7] == AVC_SUBUNIT_PANEL) {
+            atomic_store(&ctx->unit_info_ok, true);
+          } else if (p[5] == AVC_OPCODE_SUBUNIT_INFO && pkt_len == 11U && p[3] == AVC_RSP_STABLE
+                     && p[7] == AVC_SUBUNIT_PANEL) {
+            atomic_store(&ctx->subunit_info_ok, true);
+          } else if (p[5] == AVC_OPCODE_PASS_THROUGH && p[3] == AVC_RSP_NOT_IMPLEMENTED) {
+            atomic_store(&ctx->pass_through_ok, true);
+          } else if (p[5] == AVC_OPCODE_VENDOR_DEPENDENT && pkt_len >= 15U && p[3] == AVC_RSP_STABLE
+                     && p[9] == AVRCP_PDU_GET_CAPABILITIES) {
+            if (p[13] == AVRCP_CAP_COMPANY_ID && pkt_len == 18U) {
+              atomic_store(&ctx->get_caps_comp_ok, true);
+            } else if (p[13] == AVRCP_CAP_EVENTS_SUPPORTED && pkt_len == 15U && p[14] == 0x00U) {
+              atomic_store(&ctx->get_caps_evts_ok, true);
+            }
           }
-        } else if (pdu == AVRCP_PDU_REGISTER_NOTIFICATION) {
-          uint8_t interim[] = {(uint8_t)(((unsigned)lbl << 4) | 0x02U),
+          continue;
+        }
+
+        if (p[5] == AVC_OPCODE_VENDOR_DEPENDENT && pkt_len >= 14U) {
+          uint8_t pdu = p[9];
+
+          if (pdu == AVRCP_PDU_GET_CAPABILITIES) {
+            uint8_t rsp[] = {(uint8_t)(((unsigned)lbl << 4) | 0x02U),
+                             0x11,
+                             0x0E,
+                             AVC_RSP_STABLE,
+                             AVC_SUBUNIT_PANEL,
+                             0x00,
+                             0x00,
+                             0x19,
+                             0x58,
+                             AVRCP_PDU_GET_CAPABILITIES,
+                             0x00,
+                             0x00,
+                             0x04,
+                             AVRCP_CAP_EVENTS_SUPPORTED,
+                             0x02,
+                             0x01,
+                             AVRCP_EVENT_VOLUME_CHANGED};
+
+            atomic_store(&ctx->saw_get_caps, true);
+            send_avrcp_msg(ctx->avrcp_fd, rsp, sizeof(rsp));
+
+            if (!ctx->test_user_set_enforce && ctx->interim_vol == 0x00U) {
+              uint8_t unit_cmd[] = {0x10, 0x11, 0x0E, 0x01, 0xFF, 0x30,
+                                    0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+              uint8_t sub_cmd[] = {0x20, 0x11, 0x0E, 0x01, 0xFF, 0x31,
+                                   0x07, 0xFF, 0xFF, 0xFF, 0xFF};
+              uint8_t gc_comp[] = {0x30, 0x11, 0x0E, 0x01, 0x48, 0x00, 0x00,
+                                   0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x02};
+              uint8_t gc_evts[] = {0x40, 0x11, 0x0E, 0x01, 0x48, 0x00, 0x00,
+                                   0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x03};
+              uint8_t pt_cmd[] = {0x50, 0x11, 0x0E, 0x00, 0x48, 0x7C, 0x44, 0x00};
+
+              send_avrcp_msg(ctx->avrcp_fd, unit_cmd, sizeof(unit_cmd));
+              send_avrcp_msg(ctx->avrcp_fd, sub_cmd, sizeof(sub_cmd));
+              send_avrcp_msg(ctx->avrcp_fd, gc_comp, sizeof(gc_comp));
+              send_avrcp_msg(ctx->avrcp_fd, gc_evts, sizeof(gc_evts));
+              send_avrcp_msg(ctx->avrcp_fd, pt_cmd, sizeof(pt_cmd));
+            }
+          } else if (pdu == AVRCP_PDU_REGISTER_NOTIFICATION) {
+            uint8_t interim[] = {(uint8_t)(((unsigned)lbl << 4) | 0x02U),
+                                 0x11,
+                                 0x0E,
+                                 AVC_RSP_INTERIM,
+                                 AVC_SUBUNIT_PANEL,
+                                 0x00,
+                                 0x00,
+                                 0x19,
+                                 0x58,
+                                 AVRCP_PDU_REGISTER_NOTIFICATION,
+                                 0x00,
+                                 0x00,
+                                 0x02,
+                                 AVRCP_EVENT_VOLUME_CHANGED,
+                                 ctx->interim_vol};
+
+            atomic_store(&ctx->saw_reg_notify, true);
+            int reg_cnt = atomic_fetch_add(&ctx->reg_notify_count, 1) + 1;
+            send_avrcp_msg(ctx->avrcp_fd, interim, sizeof(interim));
+
+            if (ctx->close_mid_stream) {
+              sleep_ms(40);
+              shutdown(ctx->avrcp_fd, SHUT_RDWR);
+              atomic_store(&ctx->closed_done, true);
+              stop_peer_loop = true;
+            } else if (ctx->send_mute_changed && reg_cnt == 1) {
+              uint8_t chg[] = {0xE2,
                                0x11,
                                0x0E,
-                               AVC_RSP_INTERIM,
+                               AVC_RSP_CHANGED,
                                AVC_SUBUNIT_PANEL,
                                0x00,
                                0x00,
@@ -1278,114 +1325,91 @@ static void *avrcp_e2e_peer_fn(void *arg) {
                                0x00,
                                0x02,
                                AVRCP_EVENT_VOLUME_CHANGED,
-                               ctx->interim_vol};
+                               0x00U};
 
-          atomic_store(&ctx->saw_reg_notify, true);
-          int reg_cnt = atomic_fetch_add(&ctx->reg_notify_count, 1) + 1;
-          send_avrcp_msg(ctx->avrcp_fd, interim, sizeof(interim));
-
-          if (ctx->close_mid_stream) {
-            sleep_ms(40);
-            shutdown(ctx->avrcp_fd, SHUT_RDWR);
-            atomic_store(&ctx->closed_done, true);
-            break;
-          }
-          if (ctx->send_mute_changed && reg_cnt == 1) {
-            uint8_t chg[] = {0xE2,
+              ctx->interim_vol = 0x00U;
+              sleep_ms(30);
+              send_avrcp_msg(ctx->avrcp_fd, chg, sizeof(chg));
+            }
+          } else if (pdu == AVRCP_PDU_SET_ABSOLUTE_VOLUME) {
+            uint8_t vol = (uint8_t)(p[13] & AVRCP_VOL_MAX);
+            uint8_t acc[] = {(uint8_t)(((unsigned)lbl << 4) | 0x02U),
                              0x11,
                              0x0E,
-                             AVC_RSP_CHANGED,
+                             AVC_RSP_ACCEPTED,
                              AVC_SUBUNIT_PANEL,
                              0x00,
                              0x00,
                              0x19,
                              0x58,
-                             AVRCP_PDU_REGISTER_NOTIFICATION,
+                             AVRCP_PDU_SET_ABSOLUTE_VOLUME,
                              0x00,
                              0x00,
-                             0x02,
-                             AVRCP_EVENT_VOLUME_CHANGED,
-                             0x00U};
+                             0x01,
+                             vol};
 
-            ctx->interim_vol = 0x00U;
-            sleep_ms(30);
-            send_avrcp_msg(ctx->avrcp_fd, chg, sizeof(chg));
-          }
-        } else if (pdu == AVRCP_PDU_SET_ABSOLUTE_VOLUME) {
-          uint8_t vol = (uint8_t)(rx[13] & AVRCP_VOL_MAX);
-          uint8_t acc[] = {(uint8_t)(((unsigned)lbl << 4) | 0x02U),
-                           0x11,
-                           0x0E,
-                           AVC_RSP_ACCEPTED,
-                           AVC_SUBUNIT_PANEL,
-                           0x00,
-                           0x00,
-                           0x19,
-                           0x58,
-                           AVRCP_PDU_SET_ABSOLUTE_VOLUME,
-                           0x00,
-                           0x00,
-                           0x01,
-                           vol};
+            atomic_store(&ctx->last_set_vol, vol);
+            {
+              int cur_cnt = atomic_load(&ctx->set_vol_count);
+              if (cur_cnt < 8) {
+                ctx->set_vols[cur_cnt] = vol;
+              }
+            }
+            atomic_fetch_add(&ctx->set_vol_count, 1);
+            atomic_store(&ctx->saw_set_abs_vol, true);
+            if (ctx->delay_set_vol_ack_ms > 0) {
+              sleep_ms(ctx->delay_set_vol_ack_ms);
+            }
+            send_avrcp_msg(ctx->avrcp_fd, acc, sizeof(acc));
 
-          atomic_store(&ctx->last_set_vol, vol);
-          {
-            int cur_cnt = atomic_load(&ctx->set_vol_count);
-            if (cur_cnt < 8) {
-              ctx->set_vols[cur_cnt] = vol;
+            if (ctx->send_step2_changed && !sent_changed) {
+              uint8_t chg[] = {0xE2,
+                               0x11,
+                               0x0E,
+                               AVC_RSP_CHANGED,
+                               AVC_SUBUNIT_PANEL,
+                               0x00,
+                               0x00,
+                               0x19,
+                               0x58,
+                               AVRCP_PDU_REGISTER_NOTIFICATION,
+                               0x00,
+                               0x00,
+                               0x02,
+                               AVRCP_EVENT_VOLUME_CHANGED,
+                               0x02U};
+
+              sent_changed = true;
+              ctx->interim_vol = 0x02U;
+              sleep_ms(20);
+              send_avrcp_msg(ctx->avrcp_fd, chg, sizeof(chg));
+            } else if (!sent_changed && ctx->interim_vol == 0x00U && !ctx->test_user_set_enforce) {
+              uint8_t chg[] = {0xF2,
+                               0x11,
+                               0x0E,
+                               AVC_RSP_CHANGED,
+                               AVC_SUBUNIT_PANEL,
+                               0x00,
+                               0x00,
+                               0x19,
+                               0x58,
+                               AVRCP_PDU_REGISTER_NOTIFICATION,
+                               0x00,
+                               0x00,
+                               0x02,
+                               AVRCP_EVENT_VOLUME_CHANGED,
+                               0x60U};
+
+              sent_changed = true;
+              ctx->interim_vol = 0x60U;
+              sleep_ms(30);
+              send_avrcp_msg(ctx->avrcp_fd, chg, sizeof(chg));
             }
           }
-          atomic_fetch_add(&ctx->set_vol_count, 1);
-          atomic_store(&ctx->saw_set_abs_vol, true);
-          if (ctx->delay_set_vol_ack_ms > 0) {
-            sleep_ms(ctx->delay_set_vol_ack_ms);
-          }
-          send_avrcp_msg(ctx->avrcp_fd, acc, sizeof(acc));
-
-          if (ctx->send_step2_changed && !sent_changed) {
-            uint8_t chg[] = {0xE2,
-                             0x11,
-                             0x0E,
-                             AVC_RSP_CHANGED,
-                             AVC_SUBUNIT_PANEL,
-                             0x00,
-                             0x00,
-                             0x19,
-                             0x58,
-                             AVRCP_PDU_REGISTER_NOTIFICATION,
-                             0x00,
-                             0x00,
-                             0x02,
-                             AVRCP_EVENT_VOLUME_CHANGED,
-                             0x02U};
-
-            sent_changed = true;
-            ctx->interim_vol = 0x02U;
-            sleep_ms(20);
-            send_avrcp_msg(ctx->avrcp_fd, chg, sizeof(chg));
-          } else if (!sent_changed && ctx->interim_vol == 0x00U && !ctx->test_user_set_enforce) {
-            uint8_t chg[] = {0xF2,
-                             0x11,
-                             0x0E,
-                             AVC_RSP_CHANGED,
-                             AVC_SUBUNIT_PANEL,
-                             0x00,
-                             0x00,
-                             0x19,
-                             0x58,
-                             AVRCP_PDU_REGISTER_NOTIFICATION,
-                             0x00,
-                             0x00,
-                             0x02,
-                             AVRCP_EVENT_VOLUME_CHANGED,
-                             0x60U};
-
-            sent_changed = true;
-            ctx->interim_vol = 0x60U;
-            sleep_ms(30);
-            send_avrcp_msg(ctx->avrcp_fd, chg, sizeof(chg));
-          }
         }
+      }
+      if (stop_peer_loop) {
+        break;
       }
     }
   }
