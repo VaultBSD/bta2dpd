@@ -624,11 +624,206 @@ static void test_send_media_packet_resilience(void) {
   close(mp[0]);
 }
 
+static void expect_peer_cmd_reply(int peer_fd, const uint8_t *cmd, size_t cmd_len, uint8_t exp_lbl,
+                                  uint8_t exp_mtype, uint8_t exp_sig_id, uint8_t *rx_pl,
+                                  size_t rx_cap, size_t *rx_plen) {
+  uint8_t rx[128];
+  ssize_t n;
+
+  assert(send(peer_fd, cmd, cmd_len, MSG_EOR) == (ssize_t)cmd_len);
+  n = recv(peer_fd, rx, sizeof(rx), 0);
+  assert(n >= 2);
+  assert(((rx[0] >> 4) & 0x0FU) == exp_lbl);
+  assert((rx[0] & 0x03U) == exp_mtype);
+  assert((rx[1] & 0x3FU) == exp_sig_id);
+  if (rx_plen != NULL) {
+    size_t plen = (size_t)n - 2U;
+
+    assert(plen <= rx_cap);
+    if (plen > 0U && rx_pl != NULL) {
+      memcpy(rx_pl, rx + 2, plen);
+    }
+    *rx_plen = plen;
+  }
+}
+
+static void verify_source_sbc_caps(const uint8_t *pl, size_t plen) {
+  struct avdtp_sep_caps caps;
+
+  assert(avdtp_parse_capabilities_rsp(1U, pl, plen, &caps) == 0);
+  assert(caps.has_media_transport);
+  assert(caps.has_sbc);
+  assert(caps.sbc.freq_mask == (A2DP_SBC_FREQ_44100 | A2DP_SBC_FREQ_48000));
+  assert(caps.sbc.ch_mode_mask
+         == (A2DP_SBC_MODE_MONO | A2DP_SBC_MODE_DUAL_CHANNEL | A2DP_SBC_MODE_STEREO
+             | A2DP_SBC_MODE_JOINT_STEREO));
+  assert(caps.sbc.block_mask
+         == (A2DP_SBC_BLK_4 | A2DP_SBC_BLK_8 | A2DP_SBC_BLK_12 | A2DP_SBC_BLK_16));
+  assert(caps.sbc.subbands_mask == (A2DP_SBC_SB_4 | A2DP_SBC_SB_8));
+  assert(caps.sbc.alloc_mask == (A2DP_SBC_AM_SNR | A2DP_SBC_AM_LOUDNESS));
+  assert(caps.sbc.min_bitpool == 2U);
+  assert(caps.sbc.max_bitpool == 53U);
+}
+
+static void exercise_peer_cmd_suite(int peer_fd, bool expect_in_use) {
+  uint8_t cmd[4];
+  uint8_t pl[64];
+  size_t plen = 0U;
+  struct avdtp_sep seps[4];
+
+  /* Incoming AVDTP_DISCOVER */
+  assert(avdtp_build_discover(1U, cmd, sizeof(cmd)) == 2);
+  expect_peer_cmd_reply(peer_fd, cmd, 2U, 1U, AVDTP_MSG_RESPONSE_ACCEPT, AVDTP_DISCOVER, pl,
+                        sizeof(pl), &plen);
+  assert(avdtp_parse_discover_rsp(pl, plen, seps, 4U) == 1);
+  assert(seps[0].seid == 1U);
+  assert(seps[0].in_use == expect_in_use);
+  assert(seps[0].media_type == AVDTP_MEDIA_AUDIO);
+  assert(seps[0].tsep == AVDTP_TSEP_SRC);
+
+  /* Incoming AVDTP_GET_CAPABILITIES with valid SEID 1 */
+  assert(avdtp_build_get_capabilities(2U, AVDTP_GET_CAPABILITIES, 1U, cmd, sizeof(cmd)) == 3);
+  expect_peer_cmd_reply(peer_fd, cmd, 3U, 2U, AVDTP_MSG_RESPONSE_ACCEPT, AVDTP_GET_CAPABILITIES, pl,
+                        sizeof(pl), &plen);
+  verify_source_sbc_caps(pl, plen);
+
+  /* Incoming AVDTP_GET_ALL_CAPABILITIES with valid SEID 1 */
+  assert(avdtp_build_get_capabilities(3U, AVDTP_GET_ALL_CAPABILITIES, 1U, cmd, sizeof(cmd)) == 3);
+  expect_peer_cmd_reply(peer_fd, cmd, 3U, 3U, AVDTP_MSG_RESPONSE_ACCEPT, AVDTP_GET_ALL_CAPABILITIES,
+                        pl, sizeof(pl), &plen);
+  verify_source_sbc_caps(pl, plen);
+
+  /* Incoming AVDTP_GET_CAPABILITIES with invalid SEID 2 -> BAD_ACP_SEID */
+  assert(avdtp_build_get_capabilities(4U, AVDTP_GET_CAPABILITIES, 2U, cmd, sizeof(cmd)) == 3);
+  expect_peer_cmd_reply(peer_fd, cmd, 3U, 4U, AVDTP_MSG_RESPONSE_REJECT, AVDTP_GET_CAPABILITIES, pl,
+                        sizeof(pl), &plen);
+  assert(plen == 1U && pl[0] == AVDTP_ERR_BAD_ACP_SEID);
+
+  /* Incoming AVDTP_GET_ALL_CAPABILITIES with invalid SEID 0 -> BAD_ACP_SEID */
+  cmd[0] = (5U << 4) | AVDTP_MSG_COMMAND;
+  cmd[1] = AVDTP_GET_ALL_CAPABILITIES;
+  cmd[2] = 0x00U;
+  expect_peer_cmd_reply(peer_fd, cmd, 3U, 5U, AVDTP_MSG_RESPONSE_REJECT, AVDTP_GET_ALL_CAPABILITIES,
+                        pl, sizeof(pl), &plen);
+  assert(plen == 1U && pl[0] == AVDTP_ERR_BAD_ACP_SEID);
+
+  /* Incoming GET_CAPABILITIES / GET_ALL_CAPABILITIES with short payload (plen == 0) */
+  cmd[0] = (6U << 4) | AVDTP_MSG_COMMAND;
+  cmd[1] = AVDTP_GET_CAPABILITIES;
+  expect_peer_cmd_reply(peer_fd, cmd, 2U, 6U, AVDTP_MSG_RESPONSE_REJECT, AVDTP_GET_CAPABILITIES, pl,
+                        sizeof(pl), &plen);
+  assert(plen == 1U && pl[0] == AVDTP_ERR_BAD_ACP_SEID);
+
+  cmd[0] = (7U << 4) | AVDTP_MSG_COMMAND;
+  cmd[1] = AVDTP_GET_ALL_CAPABILITIES;
+  expect_peer_cmd_reply(peer_fd, cmd, 2U, 7U, AVDTP_MSG_RESPONSE_REJECT, AVDTP_GET_ALL_CAPABILITIES,
+                        pl, sizeof(pl), &plen);
+  assert(plen == 1U && pl[0] == AVDTP_ERR_BAD_ACP_SEID);
+
+  /* Incoming unsupported commands -> AVDTP_ERR_NOT_SUPPORTED_CMD */
+  cmd[0] = (8U << 4) | AVDTP_MSG_COMMAND;
+  cmd[1] = AVDTP_GET_CONFIGURATION;
+  cmd[2] = (1U << 2);
+  expect_peer_cmd_reply(peer_fd, cmd, 3U, 8U, AVDTP_MSG_RESPONSE_REJECT, AVDTP_GET_CONFIGURATION,
+                        pl, sizeof(pl), &plen);
+  assert(plen == 1U && pl[0] == AVDTP_ERR_NOT_SUPPORTED_CMD);
+
+  cmd[0] = (9U << 4) | AVDTP_MSG_COMMAND;
+  cmd[1] = 0x3EU;
+  expect_peer_cmd_reply(peer_fd, cmd, 2U, 9U, AVDTP_MSG_RESPONSE_REJECT, 0x3EU, pl, sizeof(pl),
+                        &plen);
+  assert(plen == 1U && pl[0] == AVDTP_ERR_NOT_SUPPORTED_CMD);
+}
+
+static void *dual_role_peer_thread(void *arg) {
+  int peer_fd = *(int *)arg;
+  uint8_t rx[64];
+  ssize_t n;
+  uint8_t lbl;
+  uint8_t sig_id;
+  uint8_t disc[] = {(1 << 2), (AVDTP_MEDIA_AUDIO << 4) | (AVDTP_TSEP_SNK << 3)};
+  uint8_t close_cmd[3];
+
+  /* Phase 1: intercept outgoing DISCOVER inside bta2dpd_avdtp_transact (state == IDLE) */
+  n = recv(peer_fd, rx, sizeof(rx), 0);
+  assert(n == 2);
+  lbl = (uint8_t)((rx[0] >> 4) & 0x0FU);
+  sig_id = (uint8_t)(rx[1] & 0x3FU);
+  assert(sig_id == AVDTP_DISCOVER);
+
+  exercise_peer_cmd_suite(peer_fd, false);
+  send_accept_with_payload(peer_fd, lbl, sig_id, disc, sizeof(disc));
+
+  /* Phase 2: exercise incoming commands inside bta2dpd_run_a2dp_session (state == OPEN) */
+  exercise_peer_cmd_suite(peer_fd, true);
+
+  close_cmd[0] = (10U << 4) | AVDTP_MSG_COMMAND;
+  close_cmd[1] = AVDTP_CLOSE;
+  close_cmd[2] = (1U << 2);
+  expect_peer_cmd_reply(peer_fd, close_cmd, sizeof(close_cmd), 10U, AVDTP_MSG_RESPONSE_ACCEPT,
+                        AVDTP_CLOSE, NULL, 0U, NULL);
+  return NULL;
+}
+
+static void test_peer_incoming_commands(void) {
+  struct bta2dpd_state st;
+  struct avdtp_session sess;
+  struct a2dp_selected_config sel;
+  pthread_t peer_th;
+  int sig_pair[2];
+  int med_pair[2];
+  uint8_t cmd[4];
+  uint8_t rsp[64];
+  size_t rlen = 0U;
+  int clen;
+  uint8_t lbl;
+
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, med_pair) == 0);
+  assert(bta2dpd_state_init(&st) == 0);
+  avdtp_session_init(&sess);
+
+  assert(pthread_create(&peer_th, NULL, dual_role_peer_thread, &sig_pair[1]) == 0);
+
+  lbl = avdtp_session_next_label(&sess);
+  clen = avdtp_build_discover(lbl, cmd, sizeof(cmd));
+  assert(clen == 2);
+  assert(bta2dpd_avdtp_transact(&st, sig_pair[0], &sess, cmd, (size_t)clen, lbl, AVDTP_DISCOVER,
+                                rsp, sizeof(rsp), &rlen, NULL)
+         == 0);
+  assert(rlen == 2U);
+
+  /* Transition to OPEN and verify run_a2dp_session handles incoming peer commands too. */
+  sess.state = AVDTP_STATE_OPEN;
+  memset(&sel, 0, sizeof(sel));
+  sel.acp_seid = 1U;
+  sel.int_seid = 1U;
+  sel.codec_type = A2DP_CODEC_SBC;
+  sel.sample_rate = 48000U;
+  sel.channels = 2U;
+  sel.sbc_freq = A2DP_SBC_FREQ_48000;
+  sel.sbc_mode = A2DP_SBC_MODE_JOINT_STEREO;
+  sel.sbc_blocks = A2DP_SBC_BLK_16;
+  sel.sbc_subbands = A2DP_SBC_SB_8;
+  sel.sbc_alloc = A2DP_SBC_AM_LOUDNESS;
+  sel.sbc_bitpool = 53U;
+
+  bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+
+  pthread_join(peer_th, NULL);
+  close(sig_pair[0]);
+  close(sig_pair[1]);
+  close(med_pair[0]);
+  close(med_pair[1]);
+  bta2dpd_state_destroy(&st);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
   run_e2e_variant(false);
   run_e2e_variant(true);
   test_peer_suspend_start_close_flow();
+  test_peer_incoming_commands();
   test_setup_error_paths();
   test_send_media_packet_resilience();
   puts("test_session_e2e: PASS");

@@ -56,12 +56,58 @@ void bta2dpd_state_destroy(struct bta2dpd_state *st) {
   pthread_mutex_destroy(&st->lock);
 }
 
+static void send_avdtp_reject(int sig_fd, uint8_t tx_label, uint8_t sig_id, uint8_t err_code) {
+  uint8_t rsp[3];
+
+  rsp[0] =
+      (uint8_t)(((tx_label & 0x0FU) << 4) | (AVDTP_PKT_SINGLE << 2) | AVDTP_MSG_RESPONSE_REJECT);
+  rsp[1] = (uint8_t)(sig_id & 0x3FU);
+  rsp[2] = err_code;
+  (void)send(sig_fd, rsp, sizeof(rsp), 0);
+}
+
 static void handle_peer_command(int sig_fd, struct avdtp_session *sess, uint8_t tx_label,
-                                uint8_t sig_id, bool *peer_closed) {
-  uint8_t rsp[4];
+                                uint8_t sig_id, const uint8_t *pl, size_t plen, bool *peer_closed) {
+  uint8_t rsp[16];
   int rlen;
 
   switch (sig_id) {
+  case AVDTP_DISCOVER:
+    rlen = avdtp_build_response_accept(tx_label, sig_id, rsp, sizeof(rsp));
+    if (rlen == 2) {
+      rsp[2] = (uint8_t)((1U << 2) | ((sess->state >= AVDTP_STATE_CONFIGURED) ? 0x02U : 0x00U));
+      rsp[3] = (uint8_t)((AVDTP_MEDIA_AUDIO << 4) | (AVDTP_TSEP_SRC << 3));
+      (void)send(sig_fd, rsp, 4U, 0);
+    }
+    break;
+  case AVDTP_GET_CAPABILITIES:
+  case AVDTP_GET_ALL_CAPABILITIES: {
+    uint8_t seid = (plen >= 1U && pl != NULL) ? (uint8_t)((pl[0] >> 2) & 0x3FU) : 0U;
+
+    if (seid == 1U) {
+      rlen = avdtp_build_response_accept(tx_label, sig_id, rsp, sizeof(rsp));
+      if (rlen == 2) {
+        rsp[2] = AVDTP_CAT_MEDIA_TRANSPORT;
+        rsp[3] = 0x00U;
+        rsp[4] = AVDTP_CAT_MEDIA_CODEC;
+        rsp[5] = 0x06U;
+        rsp[6] = (uint8_t)(AVDTP_MEDIA_AUDIO << 4);
+        rsp[7] = A2DP_CODEC_SBC;
+        rsp[8] = (uint8_t)(A2DP_SBC_FREQ_44100 | A2DP_SBC_FREQ_48000 | A2DP_SBC_MODE_MONO
+                           | A2DP_SBC_MODE_DUAL_CHANNEL | A2DP_SBC_MODE_STEREO
+                           | A2DP_SBC_MODE_JOINT_STEREO);
+        rsp[9] =
+            (uint8_t)(A2DP_SBC_BLK_4 | A2DP_SBC_BLK_8 | A2DP_SBC_BLK_12 | A2DP_SBC_BLK_16
+                      | A2DP_SBC_SB_4 | A2DP_SBC_SB_8 | A2DP_SBC_AM_SNR | A2DP_SBC_AM_LOUDNESS);
+        rsp[10] = 2U;
+        rsp[11] = 53U;
+        (void)send(sig_fd, rsp, 12U, 0);
+      }
+    } else {
+      send_avdtp_reject(sig_fd, tx_label, sig_id, AVDTP_ERR_BAD_ACP_SEID);
+    }
+    break;
+  }
   case AVDTP_DELAYREPORT:
   case AVDTP_SUSPEND:
   case AVDTP_START:
@@ -87,6 +133,7 @@ static void handle_peer_command(int sig_fd, struct avdtp_session *sess, uint8_t 
     }
     break;
   default:
+    send_avdtp_reject(sig_fd, tx_label, sig_id, AVDTP_ERR_NOT_SUPPORTED_CMD);
     break;
   }
 }
@@ -161,7 +208,7 @@ int bta2dpd_avdtp_transact(struct bta2dpd_state *st, int sig_fd, struct avdtp_se
       if (mtype == AVDTP_MSG_COMMAND) {
         bool closed = false;
 
-        handle_peer_command(sig_fd, sess, rlbl, rsig, &closed);
+        handle_peer_command(sig_fd, sess, rlbl, rsig, pl, plen, &closed);
         if (closed) {
           return -1;
         }
@@ -518,7 +565,7 @@ void bta2dpd_run_a2dp_session(struct bta2dpd_state *st, int sig_fd, int media_fd
           && mtype == AVDTP_MSG_COMMAND) {
         bool closed = false;
 
-        handle_peer_command(sig_fd, sess, rlbl, rsig, &closed);
+        handle_peer_command(sig_fd, sess, rlbl, rsig, pl, plen, &closed);
         if (closed) {
           break;
         }
