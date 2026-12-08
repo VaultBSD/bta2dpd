@@ -56,8 +56,10 @@ static void *producer_thread(void *arg) {
   pthread_mutex_lock(&ctx->st->lock);
   ctx->st->open_clients = 0;
   pthread_mutex_unlock(&ctx->st->lock);
+  bta2dpd_session_wakeup(ctx->st);
   sleep_ms(80);
   atomic_store(&ctx->st->running, 0);
+  bta2dpd_session_wakeup(ctx->st);
   return NULL;
 }
 

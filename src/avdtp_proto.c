@@ -78,6 +78,9 @@ void avdtp_session_on_response(struct avdtp_session *sess, uint8_t sig_id, uint8
   case AVDTP_ABORT:
     sess->state = AVDTP_STATE_IDLE;
     break;
+  case AVDTP_RECONFIGURE:
+    sess->state = AVDTP_STATE_OPEN;
+    break;
   default:
     break;
   }
@@ -134,6 +137,34 @@ int avdtp_build_set_configuration(uint8_t tx_label, const struct a2dp_selected_c
   /* Service Category: Media Transport (0x01), length 0 */
   buf[off++] = AVDTP_CAT_MEDIA_TRANSPORT;
   buf[off++] = 0x00;
+
+  /* Service Category: Media Codec (0x07) */
+  buf[off++] = AVDTP_CAT_MEDIA_CODEC;
+  buf[off++] = (uint8_t)(2U + cfg->codec_info_len);
+  buf[off++] = (uint8_t)(AVDTP_MEDIA_AUDIO << 4);
+  buf[off++] = cfg->codec_type;
+  memcpy(buf + off, cfg->codec_info, cfg->codec_info_len);
+  off += cfg->codec_info_len;
+
+  return ((int)off);
+}
+
+int avdtp_build_reconfigure(uint8_t tx_label, const struct a2dp_selected_config *cfg,
+                            uint8_t *buf, size_t cap) {
+  size_t off;
+
+  if (cfg == NULL || buf == NULL || cfg->acp_seid == 0 || cfg->acp_seid > 63)
+    return (-1);
+  if (cfg->codec_info_len == 0 || cfg->codec_info_len > sizeof(cfg->codec_info))
+    return (-1);
+  if (cap < 7U + cfg->codec_info_len)
+    return (-1);
+
+  if (build_hdr(tx_label, AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND, AVDTP_RECONFIGURE, buf, cap) < 0)
+    return (-1);
+
+  off = 2;
+  buf[off++] = (uint8_t)((cfg->acp_seid & 0x3FU) << 2);
 
   /* Service Category: Media Codec (0x07) */
   buf[off++] = AVDTP_CAT_MEDIA_CODEC;

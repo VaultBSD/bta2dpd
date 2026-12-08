@@ -67,6 +67,18 @@ static void test_builders_state_and_reassembly(void) {
   len = avdtp_build_set_configuration(3, &cfg, buf, sizeof(buf));
   assert(len == 16 && buf[0] == 0x30 && buf[1] == AVDTP_SET_CONFIGURATION);
 
+  assert(avdtp_build_reconfigure(3, NULL, buf, sizeof(buf)) == -1);
+  cfg.acp_seid = 0;
+  assert(avdtp_build_reconfigure(3, &cfg, buf, sizeof(buf)) == -1);
+  cfg.acp_seid = 2;
+  cfg.codec_info_len = 0;
+  assert(avdtp_build_reconfigure(3, &cfg, buf, sizeof(buf)) == -1);
+  cfg.codec_info_len = 6;
+  assert(avdtp_build_reconfigure(3, &cfg, buf, 12) == -1);
+  len = avdtp_build_reconfigure(3, &cfg, buf, sizeof(buf));
+  assert(len == 13 && buf[0] == 0x30 && buf[1] == AVDTP_RECONFIGURE && buf[2] == (2 << 2));
+  assert(buf[3] == AVDTP_CAT_MEDIA_CODEC && buf[4] == 8 && buf[6] == A2DP_CODEC_AAC);
+
   assert(avdtp_build_simple_cmd(4, AVDTP_OPEN, 0, buf, sizeof(buf)) == -1);
   assert(avdtp_build_simple_cmd(4, AVDTP_OPEN, 64, buf, sizeof(buf)) == -1);
   assert(avdtp_build_simple_cmd(4, AVDTP_OPEN, 2, buf, 2) == -1);
@@ -86,6 +98,10 @@ static void test_builders_state_and_reassembly(void) {
   avdtp_session_on_response(&sess, AVDTP_START, AVDTP_MSG_RESPONSE_ACCEPT);
   assert(sess.state == AVDTP_STATE_STREAMING);
   avdtp_session_on_response(&sess, AVDTP_SUSPEND, AVDTP_MSG_RESPONSE_ACCEPT);
+  assert(sess.state == AVDTP_STATE_OPEN);
+  avdtp_session_on_response(&sess, AVDTP_START, AVDTP_MSG_RESPONSE_ACCEPT);
+  assert(sess.state == AVDTP_STATE_STREAMING);
+  avdtp_session_on_response(&sess, AVDTP_RECONFIGURE, AVDTP_MSG_RESPONSE_ACCEPT);
   assert(sess.state == AVDTP_STATE_OPEN);
   avdtp_session_on_response(&sess, AVDTP_CLOSE, AVDTP_MSG_RESPONSE_ACCEPT);
   assert(sess.state == AVDTP_STATE_IDLE);

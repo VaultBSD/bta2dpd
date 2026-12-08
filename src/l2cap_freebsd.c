@@ -226,12 +226,65 @@ int bta2dpd_ensure_acl_encrypted(struct bta2dpd_state *st, int *hold_fd_out) {
   }
 
   if (!have_con) {
-    for (int i = 0; i < 60 && atomic_load(&st->running) != 0; i++) {
+    struct bt_devfilter con_flt;
+    struct bt_devfilter old_flt;
+    bool have_old_flt = false;
+    struct timespec start;
+    struct timespec now;
+
+    memset(&con_flt, 0, sizeof(con_flt));
+    bt_devfilter_pkt_set(&con_flt, NG_HCI_EVENT_PKT);
+    bt_devfilter_evt_set(&con_flt, NG_HCI_EVENT_CON_COMPL);
+    bt_devfilter_evt_set(&con_flt, NG_HCI_EVENT_DISCON_COMPL);
+    if (bt_devfilter(hfd, &con_flt, &old_flt) == 0)
+      have_old_flt = true;
+
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (atomic_load(&st->running) != 0) {
+      struct pollfd pfds[2];
+      long elapsed_us;
+      long rem_us;
+      int wait_ms;
+      int pr;
+
       have_con = find_open_acl_con(hfd, &st->cfg.remote_bdaddr, &found);
       if (have_con)
         break;
-      usleep(100000);
+
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      elapsed_us = bta2dpd_timespec_diff_us(&now, &start);
+      rem_us = 6000000L - elapsed_us;
+      if (rem_us <= 0L)
+        break;
+      wait_ms = (int)((rem_us + 999L) / 1000L);
+      if (wait_ms > 500)
+        wait_ms = 500;
+
+      pfds[0].fd = hold_fd;
+      pfds[0].events = POLLOUT;
+      pfds[0].revents = 0;
+      pfds[1].fd = hfd;
+      pfds[1].events = POLLIN;
+      pfds[1].revents = 0;
+
+      pr = poll(pfds, 2, wait_ms);
+      if (pr < 0) {
+        if (errno == EINTR)
+          continue;
+        break;
+      }
+      if ((pfds[1].revents & POLLIN) != 0) {
+        uint8_t evt_buf[258];
+        (void)bt_devrecv(hfd, evt_buf, sizeof(evt_buf), 0);
+      }
+      if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        have_con = find_open_acl_con(hfd, &st->cfg.remote_bdaddr, &found);
+        break;
+      }
     }
+
+    if (have_old_flt)
+      (void)bt_devfilter(hfd, &old_flt, NULL);
   }
 
   if (!have_con) {

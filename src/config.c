@@ -169,6 +169,25 @@ int bta2dpd_parse_sample_rate(const char *str, uint32_t *out) {
   return 0;
 }
 
+int bta2dpd_parse_ctrl_fd(const char *str, int *out) {
+  char *end = NULL;
+  long val;
+
+  if (str == NULL || out == NULL || str[0] == '\0') {
+    return -1;
+  }
+  if (!isdigit((unsigned char)str[0])) {
+    return -1;
+  }
+  errno = 0;
+  val = strtol(str, &end, 10);
+  if (errno != 0 || end == NULL || *end != '\0' || val < 0 || val > INT_MAX) {
+    return -1;
+  }
+  *out = (int)val;
+  return 0;
+}
+
 void bta2dpd_config_init(struct bta2dpd_config *cfg) {
   if (cfg == NULL) {
     return;
@@ -180,6 +199,7 @@ void bta2dpd_config_init(struct bta2dpd_config *cfg) {
   cfg->codec_pref = A2DP_CODEC_PREF_AUTO;
   cfg->quality = A2DP_QUALITY_HIGH;
   cfg->sample_rate = 48000U;
+  cfg->ctrl_fd = -1;
 }
 
 int bta2dpd_parse_args(struct bta2dpd_config *cfg, int argc, char *const *argv,
@@ -199,7 +219,7 @@ int bta2dpd_parse_args(struct bta2dpd_config *cfg, int argc, char *const *argv,
   opterr = 0;
   optind = 1;
 
-  while ((ch = getopt(argc, argv, "d:u:b:c:q:r:n:s:kfvh")) != -1) {
+  while ((ch = getopt(argc, argv, "d:u:b:c:q:r:n:s:C:kfvh")) != -1) {
     switch (ch) {
     case 'd':
       if (!bta2dpd_parse_bdaddr(optarg, &cfg->remote_bdaddr)) {
@@ -237,6 +257,12 @@ int bta2dpd_parse_args(struct bta2dpd_config *cfg, int argc, char *const *argv,
       break;
     case 's':
       bta2dpd_copy_str(cfg->state_file, optarg, sizeof(cfg->state_file));
+      break;
+    case 'C':
+      if (bta2dpd_parse_ctrl_fd(optarg, &cfg->ctrl_fd) < 0) {
+        opterr = saved_opterr;
+        return -1;
+      }
       break;
     case 'k':
       cfg->manage_symlink = true;

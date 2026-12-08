@@ -1,5 +1,5 @@
 project('bta2dpd', 'c',
-  version: '0.1.1',
+  version: '0.1.4',
   license: 'BSD-2-Clause',
   default_options: [
     'c_std=c11',

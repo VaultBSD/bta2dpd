@@ -38,6 +38,7 @@ struct bta2dpd_config {
   enum a2dp_codec_pref codec_pref;
   enum a2dp_quality quality;
   uint32_t sample_rate;
+  int ctrl_fd;
   bool manage_symlink;
   bool foreground;
   bool verbose;
@@ -49,6 +50,7 @@ int bta2dpd_format_bdaddr(const bdaddr_t *addr, char *buf, size_t cap);
 int bta2dpd_parse_codec(const char *str, enum a2dp_codec_pref *out);
 int bta2dpd_parse_quality(const char *str, enum a2dp_quality *out);
 int bta2dpd_parse_sample_rate(const char *str, uint32_t *out);
+int bta2dpd_parse_ctrl_fd(const char *str, int *out);
 void bta2dpd_config_init(struct bta2dpd_config *cfg);
 int bta2dpd_parse_args(struct bta2dpd_config *cfg, int argc, char *const *argv, bool *has_addr_out);
 int bta2dpd_write_state_file(const char *path, const struct a2dp_selected_config *cfg);

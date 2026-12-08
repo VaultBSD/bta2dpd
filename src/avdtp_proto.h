@@ -209,6 +209,10 @@ struct avdtp_session {
   uint8_t local_seid;
   uint8_t remote_seid;
 
+  /* Cached remote sink SEP capabilities for live codec/quality switching */
+  struct avdtp_sep_caps caps[AVDTP_MAX_SEPS];
+  size_t n_caps;
+
   /* Fragmentation reassembly state for incoming signalling packets */
   uint8_t rx_buf[AVDTP_RX_BUF_SIZE];
   size_t rx_len;
@@ -235,6 +239,8 @@ int avdtp_build_get_capabilities(uint8_t tx_label, uint8_t signal_id, uint8_t ac
                                  uint8_t *buf, size_t cap);
 int avdtp_build_set_configuration(uint8_t tx_label, const struct a2dp_selected_config *cfg,
                                   uint8_t *buf, size_t cap);
+int avdtp_build_reconfigure(uint8_t tx_label, const struct a2dp_selected_config *cfg,
+                            uint8_t *buf, size_t cap);
 int avdtp_build_simple_cmd(uint8_t tx_label, uint8_t signal_id, uint8_t acp_seid, uint8_t *buf,
                            size_t cap);
 int avdtp_build_response_accept(uint8_t tx_label, uint8_t signal_id, uint8_t *buf, size_t cap);

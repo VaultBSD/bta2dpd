@@ -221,12 +221,25 @@ static void test_config_and_time(void) {
   assert(bta2dpd_parse_sample_rate("48000x", &rate) == -1);
   assert(bta2dpd_parse_sample_rate("", &rate) == -1);
 
+  {
+    int ctrl_fd = -1;
+    assert(bta2dpd_parse_ctrl_fd(NULL, &ctrl_fd) == -1);
+    assert(bta2dpd_parse_ctrl_fd("", &ctrl_fd) == -1);
+    assert(bta2dpd_parse_ctrl_fd("-1", &ctrl_fd) == -1);
+    assert(bta2dpd_parse_ctrl_fd("4x", &ctrl_fd) == -1);
+    assert(bta2dpd_parse_ctrl_fd(" 4", &ctrl_fd) == -1);
+    assert(bta2dpd_parse_ctrl_fd("4", NULL) == -1);
+    assert(bta2dpd_parse_ctrl_fd("4", &ctrl_fd) == 0 && ctrl_fd == 4);
+    assert(bta2dpd_parse_ctrl_fd("0", &ctrl_fd) == 0 && ctrl_fd == 0);
+  }
+
   bta2dpd_config_init(NULL);
   bta2dpd_config_init(&cfg);
   assert(strcmp(cfg.hci_node, "ubt0hci") == 0);
   assert(strcmp(cfg.dsp_name, "dsp.bta2dp") == 0);
   assert(cfg.state_file[0] == '\0');
   assert(cfg.sample_rate == 48000U);
+  assert(cfg.ctrl_fd == -1);
 
   {
     char a0[] = "bta2dpd";
@@ -249,10 +262,12 @@ static void test_config_and_time(void) {
     char a17[] = "-k";
     char a18[] = "-f";
     char a19[] = "-v";
-    char *argv_ok[] = {a0,  a1,  a2,  a3,  a4,  a5,  a6,  a7,  a8,  a9,
-                       a10, a11, a12, a13, a14, a15, a16, a17, a18, a19};
+    char a20[] = "-C";
+    char a21[] = "7";
+    char *argv_ok[] = {a0,  a1,  a2,  a3,  a4,  a5,  a6,  a7,  a8,  a9,  a10,
+                       a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21};
 
-    assert(bta2dpd_parse_args(&cfg, 20, argv_ok, &has_addr) == 0);
+    assert(bta2dpd_parse_args(&cfg, 22, argv_ok, &has_addr) == 0);
     assert(has_addr);
     assert(strcmp(cfg.hci_node, "ubt1hci") == 0);
     assert(strcmp(cfg.ubt_node, "ubt1") == 0);
@@ -261,6 +276,7 @@ static void test_config_and_time(void) {
     assert(cfg.sample_rate == 44100U);
     assert(strcmp(cfg.dsp_name, "dsp.test") == 0);
     assert(strcmp(cfg.state_file, "/tmp/bta2dpd-arg.state") == 0);
+    assert(cfg.ctrl_fd == 7);
     assert(cfg.manage_symlink && cfg.foreground && cfg.verbose);
   }
 

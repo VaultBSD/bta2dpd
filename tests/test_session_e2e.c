@@ -42,17 +42,23 @@ static void make_media_dgram_pair(int med_pair[2]) {
 struct sim_peer_cfg {
   int sig_fd;
   bool offer_aac;
+  bool offer_sbc_44100;
   bool fail_get_all_caps;
   bool fail_all_caps;
   bool empty_discover;
   bool only_src_discover;
   bool reject_set_config;
   bool reject_start;
+  bool reject_reconfigure;
   bool send_bad_rx;
   bool send_peer_suspend_resume_then_close;
   bool abort_on_open;
   bool reject_discover;
   bool send_peer_cmd_during_discover;
+  _Atomic int reconfigures_seen;
+  _Atomic int closes_seen;
+  _Atomic int starts_seen;
+  _Atomic int suspends_seen;
 };
 
 static void send_accept_with_payload(int fd, uint8_t lbl, uint8_t sig_id, const uint8_t *pl,
@@ -78,7 +84,7 @@ static void send_reject(int fd, uint8_t lbl, uint8_t sig_id, uint8_t err) {
 }
 
 static void *sim_peer_thread(void *arg) {
-  const struct sim_peer_cfg *pc = (const struct sim_peer_cfg *)arg;
+  struct sim_peer_cfg *pc = (struct sim_peer_cfg *)arg;
   int stream_starts_seen = 0;
 
   for (;;) {
@@ -176,13 +182,15 @@ static void *sim_peer_thread(void *arg) {
                          0x00};
         send_accept_with_payload(pc->sig_fd, lbl, sig_id, aac, sizeof(aac));
       } else {
+        uint8_t sbc_freq =
+            (uint8_t)(A2DP_SBC_FREQ_48000 | (pc->offer_sbc_44100 ? A2DP_SBC_FREQ_44100 : 0U));
         uint8_t sbc[] = {AVDTP_CAT_MEDIA_TRANSPORT,
                          0,
                          AVDTP_CAT_MEDIA_CODEC,
                          6,
                          0x00,
                          A2DP_CODEC_SBC,
-                         A2DP_SBC_FREQ_48000 | A2DP_SBC_MODE_JOINT_STEREO,
+                         (uint8_t)(sbc_freq | A2DP_SBC_MODE_JOINT_STEREO),
                          A2DP_SBC_BLK_16 | A2DP_SBC_SB_8 | A2DP_SBC_AM_LOUDNESS,
                          2,
                          53};
@@ -210,6 +218,7 @@ static void *sim_peer_thread(void *arg) {
         send_reject(pc->sig_fd, lbl, sig_id, AVDTP_ERR_BAD_STATE);
         break;
       }
+      atomic_fetch_add(&pc->starts_seen, 1);
       send_accept_with_payload(pc->sig_fd, lbl, sig_id, NULL, 0);
       stream_starts_seen++;
       if (pc->send_peer_suspend_resume_then_close && stream_starts_seen == 2) {
@@ -234,8 +243,22 @@ static void *sim_peer_thread(void *arg) {
         (void)send(pc->sig_fd, cmd, sizeof(cmd), MSG_EOR);
       }
       break;
+    case AVDTP_RECONFIGURE:
+      if (pc->reject_reconfigure) {
+        send_reject(pc->sig_fd, lbl, sig_id, AVDTP_ERR_NOT_SUPPORTED_CMD);
+        break;
+      }
+      atomic_fetch_add(&pc->reconfigures_seen, 1);
+      send_accept_with_payload(pc->sig_fd, lbl, sig_id, NULL, 0);
+      break;
     case AVDTP_SUSPEND:
+      atomic_fetch_add(&pc->suspends_seen, 1);
+      send_accept_with_payload(pc->sig_fd, lbl, sig_id, NULL, 0);
+      break;
     case AVDTP_CLOSE:
+      atomic_fetch_add(&pc->closes_seen, 1);
+      send_accept_with_payload(pc->sig_fd, lbl, sig_id, NULL, 0);
+      break;
     case AVDTP_ABORT:
       send_accept_with_payload(pc->sig_fd, lbl, sig_id, NULL, 0);
       break;
@@ -300,9 +323,11 @@ static void *session_driver_fn(void *arg) {
   pthread_mutex_lock(&d->st->lock);
   d->st->open_clients = 0;
   pthread_mutex_unlock(&d->st->lock);
+  bta2dpd_session_wakeup(d->st);
   sleep_ms(d->sleep_before_stop_ms);
   if (d->stop_via_running) {
     atomic_store(&d->st->running, 0);
+    bta2dpd_session_wakeup(d->st);
   }
   return NULL;
 }
@@ -373,12 +398,15 @@ static void *peer_suspend_resume_driver(void *arg) {
   pthread_mutex_lock(&st->lock);
   st->open_clients = 0;
   pthread_mutex_unlock(&st->lock);
+  bta2dpd_session_wakeup(st);
   sleep_ms(90);
   pthread_mutex_lock(&st->lock);
   st->open_clients = 1;
   pthread_mutex_unlock(&st->lock);
+  bta2dpd_session_wakeup(st);
   sleep_ms(200);
   atomic_store(&st->running, 0);
+  bta2dpd_session_wakeup(st);
   return NULL;
 }
 
@@ -1556,6 +1584,7 @@ static void *avrcp_host_mixer_driver_fn(void *arg) {
     sleep_ms(20);
     atomic_store(&d->st->play_vol_pct, d->new_pct);
     atomic_fetch_add(&d->st->mixer_mod_cnt, 1);
+    bta2dpd_session_wakeup(d->st);
     if (d->av_ctx != NULL && d->wait_post_mixer_set_vol_count > 0) {
       (void)wait_avrcp_cond(d->st, d->av_ctx, 0, d->wait_post_mixer_set_vol_count, false, false);
     }
@@ -1564,8 +1593,10 @@ static void *avrcp_host_mixer_driver_fn(void *arg) {
   pthread_mutex_lock(&d->st->lock);
   d->st->open_clients = 0;
   pthread_mutex_unlock(&d->st->lock);
+  bta2dpd_session_wakeup(d->st);
   sleep_ms(70);
   atomic_store(&d->st->running, 0);
+  bta2dpd_session_wakeup(d->st);
   return NULL;
 }
 
@@ -1887,16 +1918,20 @@ static void *rapid_slider_driver_fn(void *arg) {
   sleep_ms(25);
   atomic_store(&rc->st->play_vol_pct, 80);
   atomic_fetch_add(&rc->st->mixer_mod_cnt, 1);
+  bta2dpd_session_wakeup(rc->st);
   sleep_ms(25);
   atomic_store(&rc->st->play_vol_pct, 63);
   atomic_fetch_add(&rc->st->mixer_mod_cnt, 1);
+  bta2dpd_session_wakeup(rc->st);
   (void)wait_avrcp_cond(rc->st, rc->av_ctx, 0, 2, false, false);
   sleep_ms(40);
   pthread_mutex_lock(&rc->st->lock);
   rc->st->open_clients = 0;
   pthread_mutex_unlock(&rc->st->lock);
+  bta2dpd_session_wakeup(rc->st);
   sleep_ms(70);
   atomic_store(&rc->st->running, 0);
+  bta2dpd_session_wakeup(rc->st);
   return NULL;
 }
 
@@ -2091,6 +2126,553 @@ static void test_e2e_avrcp_edge_sync_cases(void) {
   }
 }
 
+static int read_ctrl_reply(int fd, char *buf, size_t cap) {
+  size_t off = 0U;
+
+  while (off + 1U < cap) {
+    struct pollfd pfd = {fd, POLLIN, 0};
+    ssize_t n;
+
+    if (poll(&pfd, 1, 3000) <= 0) {
+      return -1;
+    }
+    n = read(fd, buf + off, 1U);
+    if (n <= 0) {
+      return -1;
+    }
+    if (buf[off] == '\n') {
+      buf[off + 1U] = '\0';
+      return 0;
+    }
+    off++;
+  }
+  return -1;
+}
+
+static int send_ctrl_cmd_and_expect(int fd, const char *cmd, const char *prefix, char *reply_buf,
+                                    size_t cap) {
+  size_t len = strlen(cmd);
+
+  if (write(fd, cmd, len) != (ssize_t)len) {
+    return -1;
+  }
+  if (read_ctrl_reply(fd, reply_buf, cap) < 0) {
+    return -1;
+  }
+  return (strncmp(reply_buf, prefix, strlen(prefix)) == 0) ? 0 : -1;
+}
+
+struct mock_media_switch_ctx {
+  int peer_fds[8];
+  int host_fds[8];
+  size_t count;
+  int reopen_count;
+};
+
+static int mock_open_media_cb(struct bta2dpd_state *st, uint16_t *omtu_out, void *user) {
+  struct mock_media_switch_ctx *ctx = (struct mock_media_switch_ctx *)user;
+  int pair[2];
+
+  (void)st;
+
+  make_media_dgram_pair(pair);
+  assert(ctx->count < 8U);
+  ctx->host_fds[ctx->count] = pair[0];
+  ctx->peer_fds[ctx->count] = pair[1];
+  ctx->count++;
+  ctx->reopen_count++;
+  *omtu_out = 1021U;
+  return pair[0];
+}
+
+struct live_ctrl_driver_ctx {
+  struct bta2dpd_state *st;
+  int ctrl_peer_fd;
+  struct mock_media_switch_ctx *media_ctx;
+  const char *state_file;
+  int mode;
+};
+
+static void *live_ctrl_driver_fn(void *arg) {
+  struct live_ctrl_driver_ctx *ctx = (struct live_ctrl_driver_ctx *)arg;
+  char reply[256];
+
+  sleep_ms(30);
+  if (ctx->mode == 0) {
+    /* Same-SEID AAC High -> Low (zero AVDTP) -> High (AVDTP_RECONFIGURE) -> Invalid */
+    assert(send_ctrl_cmd_and_expect(ctx->ctrl_peer_fd, "CODEC aac low 48000\n",
+                                    "OK codec=aac rate=48000 ch=2", reply, sizeof(reply))
+           == 0);
+    sleep_ms(35);
+    assert(send_ctrl_cmd_and_expect(ctx->ctrl_peer_fd, "CODEC aac high 48000\n",
+                                    "OK codec=aac rate=48000 ch=2", reply, sizeof(reply))
+           == 0);
+    assert(send_ctrl_cmd_and_expect(ctx->ctrl_peer_fd, "CODEC opus high 48000\n", "ERR invalid",
+                                    reply, sizeof(reply))
+           == 0);
+  } else if (ctx->mode == 1) {
+    /* Cross-SEID AAC 48k -> SBC 44.1k -> AAC 48k keeping sig_fd & avrcp_fd alive */
+    assert(send_ctrl_cmd_and_expect(ctx->ctrl_peer_fd, "CODEC sbc medium 44100\n",
+                                    "OK codec=sbc rate=44100 ch=2", reply, sizeof(reply))
+           == 0);
+    assert(atomic_load(&ctx->st->active_rate) == 44100U);
+    assert(ctx->st->active_codec == A2DP_CODEC_SBC);
+    push_square_tone(ctx->st, 15U);
+    sleep_ms(40);
+
+    assert(send_ctrl_cmd_and_expect(ctx->ctrl_peer_fd, "CODEC aac high 48000\n",
+                                    "OK codec=aac rate=48000 ch=2", reply, sizeof(reply))
+           == 0);
+    assert(atomic_load(&ctx->st->active_rate) == 48000U);
+    assert(ctx->st->active_codec == A2DP_CODEC_AAC);
+    push_square_tone(ctx->st, 20U);
+    sleep_ms(40);
+  } else if (ctx->mode == 2) {
+    /* RECONFIGURE rejected -> falls back to CLOSE + SET_CONFIGURATION + OPEN on same sig_fd */
+    assert(send_ctrl_cmd_and_expect(ctx->ctrl_peer_fd, "CODEC aac low 44100\n",
+                                    "OK codec=aac rate=44100 ch=2", reply, sizeof(reply))
+           == 0);
+    sleep_ms(30);
+  } else if (ctx->mode == 3) {
+    /* SUSPEND / RESUME */
+    assert(send_ctrl_cmd_and_expect(ctx->ctrl_peer_fd, "SUSPEND\n", "OK", reply, sizeof(reply))
+           == 0);
+    assert(atomic_load(&ctx->st->paused));
+    sleep_ms(40);
+    assert(send_ctrl_cmd_and_expect(ctx->ctrl_peer_fd, "RESUME\n", "OK", reply, sizeof(reply)) == 0);
+    assert(!atomic_load(&ctx->st->paused));
+    push_square_tone(ctx->st, 12U);
+    sleep_ms(40);
+  }
+
+  pthread_mutex_lock(&ctx->st->lock);
+  ctx->st->open_clients = 0;
+  pthread_mutex_unlock(&ctx->st->lock);
+  bta2dpd_session_wakeup(ctx->st);
+  atomic_store(&ctx->st->running, 0);
+  bta2dpd_session_wakeup(ctx->st);
+  return NULL;
+}
+
+static void test_live_ctrl_reconfigure_and_switching(void) {
+  /* Case 1: Same-SEID AAC quality switch (in-place Low, AVDTP_RECONFIGURE back to High) */
+  {
+    struct bta2dpd_state st;
+    struct avdtp_session sess;
+    struct a2dp_selected_config sel;
+    struct sim_peer_cfg pc;
+    struct live_ctrl_driver_ctx dctx;
+    pthread_t peer_th;
+    pthread_t drv_th;
+    int sig_pair[2];
+    int med_pair[2];
+    int ctrl_pair[2];
+
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    make_media_dgram_pair(med_pair);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.cfg.codec_pref = A2DP_CODEC_PREF_AAC;
+    st.cfg.quality = A2DP_QUALITY_HIGH;
+    st.ctrl_fd = ctrl_pair[0];
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    pc.offer_aac = true;
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+    assert(sel.codec_type == A2DP_CODEC_AAC && sel.bitrate == 256000U);
+    atomic_store(&st.active_rate, sel.sample_rate);
+    st.active_codec = sel.codec_type;
+
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+    push_square_tone(&st, 20U);
+
+    memset(&dctx, 0, sizeof(dctx));
+    dctx.st = &st;
+    dctx.ctrl_peer_fd = ctrl_pair[1];
+    dctx.mode = 0;
+    assert(pthread_create(&drv_th, NULL, live_ctrl_driver_fn, &dctx) == 0);
+
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 1021U, &sess, &sel);
+    pthread_join(drv_th, NULL);
+
+    /* Low used zero signaling (<= 256k), High stayed within negotiated 256k -> 0 closes, 0 reconf */
+    assert(atomic_load(&pc.closes_seen) == 1); /* Only final cleanup close on loop exit */
+    assert(drain_media(med_pair[1], NULL, 0, NULL) > 0U);
+
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[0]);
+    close(med_pair[1]);
+    close(ctrl_pair[0]);
+    close(ctrl_pair[1]);
+    bta2dpd_state_destroy(&st);
+  }
+
+  /* Case 2: Cross-SEID AAC 48k -> SBC 44.1k -> AAC 48k keeps sig_fd and AVRCP open */
+  {
+    struct bta2dpd_state st;
+    struct avdtp_session sess;
+    struct a2dp_selected_config sel;
+    struct sim_peer_cfg pc;
+    struct avrcp_e2e_peer_ctx av_ctx;
+    struct mock_media_switch_ctx mctx;
+    struct live_ctrl_driver_ctx dctx;
+    char state_path[128];
+    pthread_t peer_th;
+    pthread_t av_th;
+    pthread_t drv_th;
+    int sig_pair[2];
+    int med_pair[2];
+    int avrcp_pair[2];
+    int ctrl_pair[2];
+
+    snprintf(state_path, sizeof(state_path), "/tmp/bta2dpd_live_%ld.state", (long)getpid());
+    (void)unlink(state_path);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    make_media_dgram_pair(med_pair);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, avrcp_pair) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.cfg.codec_pref = A2DP_CODEC_PREF_AAC;
+    st.cfg.quality = A2DP_QUALITY_HIGH;
+    bta2dpd_copy_str(st.cfg.state_file, state_path, sizeof(st.cfg.state_file));
+    st.avrcp_fd = avrcp_pair[0];
+    st.ctrl_fd = ctrl_pair[0];
+
+    memset(&mctx, 0, sizeof(mctx));
+    st.open_media_cb = mock_open_media_cb;
+    st.media_cb_user = &mctx;
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    pc.offer_aac = true;
+    pc.offer_sbc_44100 = true;
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+    memset(&av_ctx, 0, sizeof(av_ctx));
+    av_ctx.avrcp_fd = avrcp_pair[1];
+    av_ctx.interim_vol = 0x50U;
+    assert(pthread_create(&av_th, NULL, avrcp_e2e_peer_fn, &av_ctx) == 0);
+
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+    assert(sel.codec_type == A2DP_CODEC_AAC);
+    atomic_store(&st.active_rate, sel.sample_rate);
+    st.active_codec = sel.codec_type;
+
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+    push_square_tone(&st, 15U);
+
+    memset(&dctx, 0, sizeof(dctx));
+    dctx.st = &st;
+    dctx.ctrl_peer_fd = ctrl_pair[1];
+    dctx.media_ctx = &mctx;
+    dctx.state_file = state_path;
+    dctx.mode = 1;
+    assert(pthread_create(&drv_th, NULL, live_ctrl_driver_fn, &dctx) == 0);
+
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 1021U, &sess, &sel);
+    pthread_join(drv_th, NULL);
+
+    assert(mctx.reopen_count == 2);
+    /* 2 closes during live cross-SEID switches + 1 final close on loop exit */
+    assert(atomic_load(&pc.closes_seen) == 3);
+    assert(drain_media(med_pair[1], NULL, 0, NULL) > 0U);
+    assert(drain_media(mctx.peer_fds[0], NULL, 0, NULL) > 0U);
+    assert(drain_media(mctx.peer_fds[1], NULL, 0, NULL) > 0U);
+    /* Final state file reflects AAC 48000 after switch back */
+    {
+      FILE *fp = fopen(state_path, "r");
+      char sbuf[128];
+      size_t nr;
+      assert(fp != NULL);
+      nr = fread(sbuf, 1, sizeof(sbuf) - 1U, fp);
+      fclose(fp);
+      sbuf[nr] = '\0';
+      assert(strstr(sbuf, "codec=aac") != NULL);
+      assert(strstr(sbuf, "sample_rate=48000") != NULL);
+    }
+
+    (void)unlink(state_path);
+    stop_peer(av_th, avrcp_pair[0], avrcp_pair[1]);
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[1]);
+    for (size_t i = 0; i < mctx.count; i++) {
+      close(mctx.peer_fds[i]);
+    }
+    if (st.media_fd >= 0) {
+      close(st.media_fd);
+    }
+    close(ctrl_pair[0]);
+    close(ctrl_pair[1]);
+    bta2dpd_state_destroy(&st);
+  }
+
+  /* Case 3: AVDTP_RECONFIGURE (Low -> High across sample rate) + rejection fallback */
+  {
+    struct bta2dpd_state st;
+    struct avdtp_session sess;
+    struct a2dp_selected_config sel;
+    struct sim_peer_cfg pc;
+    struct mock_media_switch_ctx mctx;
+    struct live_ctrl_driver_ctx dctx;
+    pthread_t peer_th;
+    pthread_t drv_th;
+    int sig_pair[2];
+    int med_pair[2];
+    int ctrl_pair[2];
+
+    /* 3a. Accepted AVDTP_RECONFIGURE */
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    make_media_dgram_pair(med_pair);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.cfg.codec_pref = A2DP_CODEC_PREF_AAC;
+    st.cfg.quality = A2DP_QUALITY_LOW;
+    st.cfg.sample_rate = 44100U;
+    st.ctrl_fd = ctrl_pair[0];
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    pc.offer_aac = true;
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+    atomic_store(&st.active_rate, sel.sample_rate);
+    st.active_codec = sel.codec_type;
+
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+    push_square_tone(&st, 15U);
+
+    memset(&dctx, 0, sizeof(dctx));
+    dctx.st = &st;
+    dctx.ctrl_peer_fd = ctrl_pair[1];
+    dctx.mode = 0; /* triggers Low 48000 (rate change from 44100 -> RECONFIGURE) + High 48000 */
+    assert(pthread_create(&drv_th, NULL, live_ctrl_driver_fn, &dctx) == 0);
+
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 1021U, &sess, &sel);
+    pthread_join(drv_th, NULL);
+
+    assert(atomic_load(&pc.reconfigures_seen) >= 1);
+    assert(atomic_load(&pc.closes_seen) == 1);
+
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[0]);
+    close(med_pair[1]);
+    close(ctrl_pair[0]);
+    close(ctrl_pair[1]);
+    bta2dpd_state_destroy(&st);
+
+    /* 3b. Rejected RECONFIGURE falls back cleanly to CLOSE + OPEN on same sig_fd */
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    make_media_dgram_pair(med_pair);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.cfg.codec_pref = A2DP_CODEC_PREF_AAC;
+    st.cfg.quality = A2DP_QUALITY_HIGH;
+    st.cfg.sample_rate = 48000U;
+    st.ctrl_fd = ctrl_pair[0];
+
+    memset(&mctx, 0, sizeof(mctx));
+    st.open_media_cb = mock_open_media_cb;
+    st.media_cb_user = &mctx;
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    pc.offer_aac = true;
+    pc.reject_reconfigure = true;
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+
+    memset(&dctx, 0, sizeof(dctx));
+    dctx.st = &st;
+    dctx.ctrl_peer_fd = ctrl_pair[1];
+    dctx.mode = 2;
+    assert(pthread_create(&drv_th, NULL, live_ctrl_driver_fn, &dctx) == 0);
+
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 1021U, &sess, &sel);
+    pthread_join(drv_th, NULL);
+
+    assert(mctx.reopen_count == 1);
+    assert(atomic_load(&pc.closes_seen) == 2);
+
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[1]);
+    close(mctx.peer_fds[0]);
+    if (st.media_fd >= 0) {
+      close(st.media_fd);
+    }
+    close(ctrl_pair[0]);
+    close(ctrl_pair[1]);
+    bta2dpd_state_destroy(&st);
+  }
+
+  /* Case 4: SUSPEND / RESUME immediately triggers AVDTP_SUSPEND and gates START */
+  {
+    struct bta2dpd_state st;
+    struct avdtp_session sess;
+    struct a2dp_selected_config sel;
+    struct sim_peer_cfg pc;
+    struct live_ctrl_driver_ctx dctx;
+    pthread_t peer_th;
+    pthread_t drv_th;
+    int sig_pair[2];
+    int med_pair[2];
+    int ctrl_pair[2];
+
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    make_media_dgram_pair(med_pair);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+    st.idle_suspend_us = 5000000L; /* Long idle timer proves SUSPEND came from ctrl, not idle */
+    st.ctrl_fd = ctrl_pair[0];
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+    pthread_mutex_lock(&st.lock);
+    st.open_clients = 1;
+    pthread_mutex_unlock(&st.lock);
+    push_square_tone(&st, 10U);
+
+    memset(&dctx, 0, sizeof(dctx));
+    dctx.st = &st;
+    dctx.ctrl_peer_fd = ctrl_pair[1];
+    dctx.mode = 3;
+    assert(pthread_create(&drv_th, NULL, live_ctrl_driver_fn, &dctx) == 0);
+
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+    pthread_join(drv_th, NULL);
+
+    assert(atomic_load(&pc.suspends_seen) == 1);
+    assert(atomic_load(&pc.starts_seen) == 2); /* Initial start + RESUME start */
+
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[0]);
+    close(med_pair[1]);
+    close(ctrl_pair[0]);
+    close(ctrl_pair[1]);
+    bta2dpd_state_destroy(&st);
+  }
+}
+
+static void *ctrl_close_while_paused_driver_fn(void *arg) {
+  struct live_ctrl_driver_ctx *ctx = arg;
+  char reply[128];
+
+  assert(send_ctrl_cmd_and_expect(ctx->ctrl_peer_fd, "SUSPEND\n", "OK", reply, sizeof(reply))
+         == 0);
+  assert(atomic_load(&ctx->st->paused));
+  sleep_ms(30);
+  close(ctx->ctrl_peer_fd);
+  ctx->ctrl_peer_fd = -1;
+  for (int i = 0; i < 40 && atomic_load(&ctx->st->paused); i++) {
+    sleep_ms(10);
+  }
+  assert(!atomic_load(&ctx->st->paused));
+  atomic_store(&ctx->st->running, 0);
+  bta2dpd_session_wakeup(ctx->st);
+  return NULL;
+}
+
+static void test_ctrl_close_while_paused_resumes(void) {
+  /* Idle handler clears paused when peer closes ctrl_fd. */
+  {
+    struct bta2dpd_state st;
+    int ctrl_pair[2];
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.ctrl_fd = ctrl_pair[0];
+
+    assert(write(ctrl_pair[1], "SUSPEND\n", 8) == 8);
+    for (int i = 0; i < 20 && !atomic_load(&st.paused); i++) {
+      bta2dpd_handle_ctrl_idle(&st);
+      if (!atomic_load(&st.paused)) {
+        sleep_ms(5);
+      }
+    }
+    assert(atomic_load(&st.paused));
+
+    close(ctrl_pair[1]);
+    for (int i = 0; i < 20 && st.ctrl_fd >= 0; i++) {
+      bta2dpd_handle_ctrl_idle(&st);
+      if (st.ctrl_fd >= 0) {
+        sleep_ms(5);
+      }
+    }
+    assert(st.ctrl_fd == -1);
+    assert(!atomic_load(&st.paused));
+    bta2dpd_state_destroy(&st);
+  }
+
+  /* Active session clears paused when peer closes ctrl_fd. */
+  {
+    struct bta2dpd_state st;
+    struct avdtp_session sess;
+    struct a2dp_selected_config sel;
+    struct sim_peer_cfg pc;
+    struct live_ctrl_driver_ctx dctx;
+    pthread_t peer_th;
+    pthread_t drv_th;
+    int sig_pair[2];
+    int med_pair[2];
+    int ctrl_pair[2];
+
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sig_pair) == 0);
+    make_media_dgram_pair(med_pair);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl_pair) == 0);
+    assert(bta2dpd_state_init(&st) == 0);
+    st.cfg.codec_pref = A2DP_CODEC_PREF_SBC;
+    st.idle_suspend_us = 5000000L;
+    st.ctrl_fd = ctrl_pair[0];
+
+    memset(&pc, 0, sizeof(pc));
+    pc.sig_fd = sig_pair[1];
+    assert(pthread_create(&peer_th, NULL, sim_peer_thread, &pc) == 0);
+
+    avdtp_session_init(&sess);
+    assert(bta2dpd_setup_avdtp_stream(&st, sig_pair[0], &sess, &sel) == 0);
+
+    memset(&dctx, 0, sizeof(dctx));
+    dctx.st = &st;
+    dctx.ctrl_peer_fd = ctrl_pair[1];
+    assert(pthread_create(&drv_th, NULL, ctrl_close_while_paused_driver_fn, &dctx) == 0);
+
+    bta2dpd_run_a2dp_session(&st, sig_pair[0], med_pair[0], 672U, &sess, &sel);
+    pthread_join(drv_th, NULL);
+
+    assert(st.ctrl_fd == -1);
+    assert(!atomic_load(&st.paused));
+
+    stop_peer(peer_th, sig_pair[0], sig_pair[1]);
+    close(med_pair[0]);
+    close(med_pair[1]);
+    bta2dpd_state_destroy(&st);
+  }
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
   run_e2e_variant(false);
@@ -2105,6 +2687,8 @@ int main(void) {
   test_e2e_avrcp_adopt_no_double_atten_and_user_set();
   test_e2e_avrcp_mid_stream_close_fallback();
   test_e2e_avrcp_edge_sync_cases();
+  test_live_ctrl_reconfigure_and_switching();
+  test_ctrl_close_while_paused_resumes();
   puts("test_session_e2e: PASS");
   return 0;
 }

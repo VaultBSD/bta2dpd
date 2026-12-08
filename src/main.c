@@ -6,6 +6,8 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,14 +28,136 @@ static struct bta2dpd_state g_state;
 
 static void on_signal(int sig __unused) {
   atomic_store_explicit(&g_state.running, 0, memory_order_relaxed);
+  bta2dpd_session_wakeup(&g_state);
 }
 
 static void sleep_interruptible(struct bta2dpd_state *st, int seconds) {
-  for (int i = 0; i < seconds * 10 && atomic_load(&st->running) != 0; i++) {
-    struct timespec req = {0, 100000000L};
+  struct timespec start;
+  struct timespec now;
+  long timeout_us = (long)seconds * 1000000L;
 
-    if (nanosleep(&req, NULL) < 0 && errno == EINTR)
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  while (atomic_load(&st->running) != 0) {
+    struct pollfd pfds[2];
+    nfds_t nfds = 0;
+    int ctrl_idx = -1;
+    int wake_idx = -1;
+    long elapsed_us;
+    long rem_us;
+    int wait_ms;
+    int pr;
+
+    bta2dpd_handle_ctrl_idle(st);
+    if (atomic_load(&st->running) == 0) {
       break;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    elapsed_us = bta2dpd_timespec_diff_us(&now, &start);
+    rem_us = timeout_us - elapsed_us;
+    if (rem_us <= 0L) {
+      break;
+    }
+    wait_ms = (int)((rem_us + 999L) / 1000L);
+
+    if (st->ctrl_fd >= 0) {
+      ctrl_idx = (int)nfds;
+      pfds[nfds].fd = st->ctrl_fd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+    if (st->wakeup_pipe[0] >= 0) {
+      wake_idx = (int)nfds;
+      pfds[nfds].fd = st->wakeup_pipe[0];
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+    if (nfds == 0) {
+      struct timespec req = {0, 0};
+
+      req.tv_sec = rem_us / 1000000L;
+      req.tv_nsec = (rem_us % 1000000L) * 1000L;
+      if (nanosleep(&req, NULL) < 0 && errno == EINTR) {
+        break;
+      }
+      continue;
+    }
+
+    pr = poll(pfds, nfds, wait_ms);
+    if (pr < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (pr == 0) {
+      break;
+    }
+    if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN) != 0) {
+      char drain[64];
+
+      while (read(st->wakeup_pipe[0], drain, sizeof(drain)) > 0) {
+      }
+    }
+    if (ctrl_idx >= 0 && pfds[ctrl_idx].revents != 0) {
+      bta2dpd_handle_ctrl_idle(st);
+    }
+  }
+}
+
+static int open_media_l2cap_cb(struct bta2dpd_state *st, uint16_t *omtu_out, void *user __unused) {
+  return bta2dpd_connect_l2cap(st, &st->local_bdaddr, &st->cfg.remote_bdaddr, AVDTP_PSM, 1024,
+                               omtu_out);
+}
+
+static void init_ctrl_channel(struct bta2dpd_state *st) {
+  int fd = st->cfg.ctrl_fd;
+
+  if (fd < 0) {
+    const char *env = getenv("BTA2DPD_CTRL_FD");
+    if (env != NULL && env[0] != '\0') {
+      if (bta2dpd_parse_ctrl_fd(env, &fd) < 0)
+        fd = -1;
+    }
+  }
+  if (fd < 0)
+    return;
+
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags >= 0)
+    (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  st->ctrl_fd = fd;
+}
+
+static void send_ctrl_ready(struct bta2dpd_state *st) {
+  static const char ready_msg[] = "READY\n";
+  size_t done = 0;
+
+  if (st->ctrl_fd < 0)
+    return;
+  while (done < sizeof(ready_msg) - 1U) {
+    ssize_t w = write(st->ctrl_fd, ready_msg + done, (sizeof(ready_msg) - 1U) - done);
+    if (w < 0) {
+      if (errno == EINTR)
+        continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        struct pollfd pfd = {st->ctrl_fd, POLLOUT, 0};
+        if (poll(&pfd, 1, 100) <= 0) {
+          close(st->ctrl_fd);
+          st->ctrl_fd = -1;
+          return;
+        }
+        continue;
+      }
+      close(st->ctrl_fd);
+      st->ctrl_fd = -1;
+      return;
+    }
+    if (w == 0)
+      return;
+    done += (size_t)w;
   }
 }
 
@@ -42,7 +166,7 @@ static void usage(void) {
                   "[-c aac|sbc|auto]\n"
                   "               [-q low|medium|high] [-r 44100|48000] "
                   "[-n dsp_name] [-s state_file]\n"
-                  "               [-k] [-f] [-v]\n");
+                  "               [-C ctrl_fd] [-k] [-f] [-v]\n");
   exit(1);
 }
 
@@ -85,6 +209,10 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  g_state.open_media_cb = open_media_l2cap_cb;
+  init_ctrl_channel(&g_state);
+  send_ctrl_ready(&g_state);
+
   while (atomic_load(&g_state.running) != 0) {
     struct avdtp_session sess;
     struct a2dp_selected_config sel_cfg;
@@ -95,6 +223,10 @@ int main(int argc, char **argv) {
     int sig_fd;
     int media_fd;
     int avrcp_fd = -1;
+
+    bta2dpd_handle_ctrl_idle(&g_state);
+    if (atomic_load(&g_state.running) == 0)
+      break;
 
     if (bta2dpd_ensure_acl_encrypted(&g_state, &hold_fd) < 0) {
       bta2dpd_log(1, "ACL encryption setup failed, retrying...\n");
@@ -163,7 +295,8 @@ int main(int argc, char **argv) {
     bta2dpd_remove_state_file(g_state.cfg.state_file);
     if (avrcp_fd >= 0)
       close(avrcp_fd);
-    close(media_fd);
+    if (g_state.media_fd >= 0)
+      close(g_state.media_fd);
     close(sig_fd);
     g_state.avrcp_fd = -1;
     g_state.media_fd = -1;
@@ -173,6 +306,10 @@ int main(int argc, char **argv) {
       sleep_interruptible(&g_state, 1);
   }
 
+  if (g_state.ctrl_fd >= 0) {
+    close(g_state.ctrl_fd);
+    g_state.ctrl_fd = -1;
+  }
   bta2dpd_remove_state_file(g_state.cfg.state_file);
   bta2dpd_audio_shutdown(&g_state);
   bta2dpd_state_destroy(&g_state);
